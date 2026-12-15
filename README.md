@@ -107,7 +107,13 @@ The [audio cleanup notebook](https://github.com/inworld-ai/voice-isolator/blob/m
 Tested on NVIDIA Ampere, Hopper and Blackwell GPUs (A100, H100, B200 and B300) and on CPU.
 Smaller GPUs are not tested yet (see [Plans](#plans)).
 
-Offline CPU inference holds about one window of audio at a time, and the attention inside a window grows with the square of its length, so memory follows the window rather than the file. The bundled 10.77 s demo runs as two 8 s windows and has been reported at a 32 GiB peak in float32, which exhausts a 32 GiB machine; the 3 s golden clip fits comfortably. To bound it, shorten the window (`--chunk-seconds 4 --overlap-seconds 1`), which trades a little cross-window context for memory, or run in bfloat16 or float16 on a GPU. A clip no longer than one window is rendered in a single pass.
+### Offline CPU memory usage
+
+Offline CPU inference can use substantial memory, especially in float32. By default, `voice-isolator-v1` processes long recordings in 8-second chunks with 2 seconds of overlap.
+
+In [issue #5](https://github.com/inworld-ai/voice-isolator/issues/5), a user reported running out of memory on a Windows 11 machine with 32 GiB of RAM while processing the 10.77-second demo clip in float32 with version 1.0.0. Memory usage varies by system and runtime.
+
+To reduce peak temporary memory use, try shorter chunks with `--chunk-seconds 4 --overlap-seconds 1`. Shorter chunks provide less audio context and may affect output quality. Total memory use still grows with recording length because offline inference keeps the full input and output in memory.
 
 ## The VIBE benchmark
 
