@@ -21,8 +21,9 @@
                                              generated, never typed
   docs/assets/board-restoration-{light,dark}.svg  the restoration board's,
                                              the same way
-  docs/assets/architecture-{light,dark}.svg  the network, from the STFT to the
-                                             isolated voice, with the two
+  docs/assets/architecture-{light,dark}.svg  the isolators' network, from the
+                                             STFT to the isolated voice, with
+                                             the vocals branch and the two
                                              checkpoints' serving modes
 
     python docs/build_figures.py [--leaderboard <board.json>]
@@ -123,13 +124,25 @@ def board_rows(board: dict, which: str | None = None) -> list:
     return rows
 
 
+def label_column(board: dict) -> float:
+    """Where the bars of a build's charts start: right of the longest label
+    of any of its boards, so no name is cut and the charts share one origin.
+    """
+    boards = list(board.get("boards") or {}) or [None]
+    widest = max((_plain_width(label, 16)
+                  for which in boards
+                  for label, _, _ in board_rows(board, which)),
+                 default=0.0)
+    return max(330.0, 28 + widest + 14)
+
+
 def board_svg(board: dict, mode: str, which: str | None = None) -> str:
     """One horizontal bar per ranked system, the score at its tip: the
     composite, or the score of the board ``which``."""
     p = PALETTES[mode]
     rows = board_rows(board, which)
     what = f"{which.capitalize()} score" if which else "Composite score"
-    left, right, top = 330.0, 84.0, 74.0
+    left, right, top = label_column(board), 84.0, 74.0
     width = 1040.0
     plot_w = width - left - right
     height = top + SLOT * len(rows) + 66
@@ -203,8 +216,14 @@ ARCH_DESC = (
     " X_hat = X + M (.) X + R, from the input spectrum X through a skip"
     " connection; iSTFT gives the isolated voice s_hat(t). The realtime"
     " checkpoint runs the same blocks causally with a look-ahead of 0, 2 or 4"
-    " frames as a learned embedding; the offline checkpoint is two-sided and"
-    " renders 8 s chunks.")
+    " frames as a learned embedding; the offline checkpoint is two-sided,"
+    " renders 8 s windows and adds a learned row per voice policy to every"
+    " band token, which picks foreground or both. At the vocals policy a"
+    " gated branch joins in, which the speech policies skip: a residual"
+    " vocals adapter after each block, a stereo exchange between the two"
+    " channels of a stereo recording, four more blocks A each entering"
+    " through a learned gate, and two heads, one for the vocals and one for"
+    " the accompaniment, over 12 s windows.")
 # The figure's words, in a small markup: *x* italic, **x** bold, ^{x} raised.
 ARCH_STAGES = (  # title, parameter lines, role
     ("STFT", ("*N* = 2048", "*H* = 480 (10 ms)", "*F* = 1025 bins"), "dsp"),
@@ -227,10 +246,17 @@ ARCH_BLOCK_TYPES = (  # tag, kind, (sub-layer, its axis) twice, settings
                     ("band Mamba", "across *B*, in each frame")),
      "selective scan · state 16 · expand 2 · conv 4"),
 )
+ARCH_VOCALS = (  # what the vocals policy adds, and where or how it runs
+    ("vocals adapter", "residual, after each block"),
+    ("stereo exchange", "between the two channels"),
+    ("4 more blocks A", "each through a learned gate"),
+    ("two heads", "vocals · accompaniment"),
+)
 ARCH_NOTES = (
     ("Realtime checkpoint", "the same blocks run causally, with a look-ahead"
      " *ℓ* ∈ {0, 2, 4} frames as a learned embedding."),
-    ("Offline checkpoint", "two-sided, 8 s chunks."),
+    ("Offline checkpoint", "two-sided, 8 s windows; a learned row per voice"
+     " policy, added to every band token, picks foreground or both."),
 )
 ARCH_WIDTH = 1040  # the board's width, so both figures display at one scale
 ARCH_MARGIN = 24
@@ -322,17 +348,21 @@ def _runs(markup: str) -> list:
     return [run for run in runs if run[0]]
 
 
+def _plain_width(text: str, size: float, bold: bool = False) -> float:
+    """The width ``text`` takes at ``size`` px, read as it stands."""
+    advances = _ADVANCE[bold]
+    em = sum(
+        advances[ord(ch) -
+                 32] if " " <= ch <= "~" else _ADVANCE_SYMBOLS.get(ch, 600)
+        for ch in text)
+    return em / 1000 * size
+
+
 def _text_width(markup: str, size: float, bold: bool = False) -> float:
     """The width ``markup`` takes at ``size`` px."""
-    total = 0.0
-    for text, _, run_bold, raised in _runs(markup):
-        advances = _ADVANCE[bold != run_bold]
-        em = sum(
-            advances[ord(ch) -
-                     32] if " " <= ch <= "~" else _ADVANCE_SYMBOLS.get(ch, 600)
-            for ch in text)
-        total += em / 1000 * size * (_SCRIPT if raised else 1)
-    return total
+    return sum(
+        _plain_width(text, size, bold != run_bold) * (_SCRIPT if raised else 1)
+        for text, _, run_bold, raised in _runs(markup))
 
 
 def _rich(x, y, markup, size, fill, bold=False, anchor="middle"):
@@ -475,37 +505,65 @@ def _block_rows(x, y, palette):
     return out
 
 
-def architecture_svg(mode: str) -> str:
-    """The network as a layer diagram: the pipeline with its tensor shapes,
-    then the insides of the two block types, then the two checkpoints."""
-    p = ARCH_PALETTES[mode]
+def _vocals_row(x, y, palette):
+    """What the vocals policy adds, as a row of boxes; (x, y) is the left edge
+    and the row's centre line."""
+    out = []
+    box_h = 52
+    out.append(_rich(x + 18, y + 2, "V", 21, palette["ink"], bold=True))
+    out.append(_rich(x + 18, y + 20, "vocals", 12.5, palette["ink3"]))
+    bx = x + 84
+    out.append(_arrow([(x + 48, y), (bx, y)], palette["line"]))
+    for k, (name, how) in enumerate(ARCH_VOCALS):
+        box_w = max(_text_width(name, 15.5, bold=True), _text_width(how,
+                                                                    13.5)) + 30
+        last = k == len(ARCH_VOCALS) - 1
+        out.append(f'<rect x="{bx:.1f}" y="{y - box_h / 2:.1f}"'
+                   f' width="{box_w:.1f}" height="{box_h}" rx="7"'
+                   f' fill="{palette["head" if last else "net"]}"/>')
+        out.append(
+            _rich(bx + box_w / 2, y - 3, name, 15.5, palette["ink"], bold=True))
+        out.append(_rich(bx + box_w / 2, y + 16, how, 13.5, palette["ink2"]))
+        if not last:
+            nxt = bx + box_w + 36
+            out.append(_arrow([(bx + box_w, y), (nxt, y)], palette["line"]))
+            bx = nxt
+    return out
+
+
+def _pipeline(palette, top, stages, shapes, total, skip, source, result):
+    """Five stages in a row between an input and an output stub: the fourth
+    stage's output meets what the skip carries around the network at a sum,
+    before the fifth. ``source`` and ``result`` are (symbol, stub width, the
+    symbol's offset). Returns the elements and the y of the skip's run."""
+    p = palette
     left, right = ARCH_MARGIN, ARCH_WIDTH - ARCH_MARGIN
-    top, h, stub, sum_r = 66, 116, 54, 13
+    h, sum_r = 116, 13
     mid = top + h / 2
     widths = [
         _text_width(title, 17.5, bold=True)
         if not lines else max([_text_width(title, 17.5, bold=True)] +
                               [_text_width(line, 15)
                                for line in lines])
-        for title, lines, _ in ARCH_STAGES
+        for title, lines, _ in stages
     ]
     widths = [w + 24 for w in widths]
     widths[-1] = max(widths[-1], 72)
-    # input stub, four stages, the sum, the iSTFT, output stub; the stubs sit
-    # flush against their stages and the other gaps share what is left
-    items = [stub] + widths[:4] + [2 * sum_r, widths[4], stub]
+    # input stub, four stages, the sum, the last stage, output stub; the stubs
+    # sit flush against their stages and the other gaps share what is left
+    items = [source[1]] + widths[:4] + [2 * sum_r, widths[4], result[1]]
     gap = (right - left - sum(items)) / 5
     xs, x = [], left
     for i, w in enumerate(items):
         xs.append(x)
         x += w + (0 if i in (0, 6) else gap)
     out = []
-    for x0, symbol, dx in ((xs[0], "*x*(*t*)", -4), (xs[7], "*ŝ*(*t*)", 2)):
+    for x0, (symbol, stub, dx) in ((xs[0], source), (xs[7], result)):
         out.append(_arrow([(x0, mid), (x0 + stub, mid)], p["line"]))
         out.append(_rich(x0 + stub / 2 + dx, mid - 10, symbol, 19, p["ink"]))
         out.append(
             _rich(x0 + stub / 2 + dx, mid + 24, "48 kHz", 13.5, p["ink3"]))
-    for (title, lines, role), j in zip(ARCH_STAGES, (1, 2, 3, 4, 6)):
+    for (title, lines, role), j in zip(stages, (1, 2, 3, 4, 6)):
         out.extend(_stage(xs[j], top, items[j], h, title, lines, p[role], p))
     sx = xs[5] + sum_r
     ends = [(xs[a] + items[a], xs[a + 1]) for a in range(1, 6)]
@@ -513,12 +571,15 @@ def architecture_svg(mode: str) -> str:
     ends[4] = (sx + sum_r, ends[4][1])
     for k, (x1, x2) in enumerate(ends):
         out.append(_arrow([(x1 + 1, mid), (x2 - 1, mid)], p["line"]))
-        if k < len(ARCH_SHAPES):
-            out.append(
-                _rich((x1 + x2) / 2, top - 16, ARCH_SHAPES[k], 16, p["ink"]))
+        if k < len(shapes):
+            out.append(_rich((x1 + x2) / 2, top - 16, shapes[k], 16, p["ink"]))
     out.append(_sum_node(sx, mid, sum_r, p))
-    out.append(_rich(sx, top - 16, ARCH_SUM, 16, p["ink"]))
-    # the skip: X leaves the STFT's arrow and reaches the sum unchanged
+    # the sum's formula sits over the sum, pulled in where it would leave the
+    # canvas
+    reach = _text_width(total, 16) / 2
+    out.append(_rich(min(sx, right - reach), top - 16, total, 16, p["ink"]))
+    # the skip: the input spectrum leaves the first stage's arrow and reaches
+    # the sum unchanged
     fork = sum(ends[0]) / 2
     under = top + h + 24
     out.append(_dot(fork, mid, 3.4, p))
@@ -526,39 +587,78 @@ def architecture_svg(mode: str) -> str:
         _arrow([(fork, mid), (fork, under), (sx, under), (sx, mid + sum_r)],
                p["line"],
                dash="5 4"))
-    out.append(_rich((fork + sx) / 2, under + 20, ARCH_SKIP, 13.5, p["ink3"]))
+    out.append(_rich((fork + sx) / 2, under + 20, skip, 13.5, p["ink3"]))
+    return out, under
+
+
+def _heading(x, y, lead, rest, palette, size=15.5):
+    """A bold lead and a quieter remark after it, on one line."""
+    return [
+        _rich(x, y, lead, size, palette["ink"], True, "start"),
+        _rich(x + 8 + _text_width(lead, size, bold=True),
+              y,
+              rest,
+              size,
+              palette["ink3"],
+              anchor="start"),
+    ]
+
+
+def _notes(x, y, notes, palette):
+    """One line per note under a figure; returns the elements and the
+    figure's height."""
+    out = [
+        _rich(x,
+              y + 23 * k,
+              f"**{lead}:** {rest}",
+              14.5,
+              palette["ink2"],
+              anchor="start") for k, (lead, rest) in enumerate(notes)
+    ]
+    return out, y + 23 * (len(notes) - 1) + 22
+
+
+def _figure(label, desc, height, palette, out):
+    return "\n".join([
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{ARCH_WIDTH}"'
+        f' height="{height:.0f}" viewBox="0 0 {ARCH_WIDTH} {height:.0f}"'
+        f' role="img" aria-label="{label}">',
+        f"<desc>{html.escape(desc)}</desc>",
+        f'<rect width="100%" height="100%" fill="{palette["bg"]}"/>',
+    ] + out + ["</svg>"])
+
+
+def architecture_svg(mode: str) -> str:
+    """The isolators' network as a layer diagram: the pipeline with its tensor
+    shapes, the insides of the two block types, what the vocals policy adds,
+    then the two checkpoints."""
+    p = ARCH_PALETTES[mode]
+    left, right = ARCH_MARGIN, ARCH_WIDTH - ARCH_MARGIN
+    out = _heading(left, 22, "Voice Isolator",
+                   "· the speech network of both isolators", p)
+    row, under = _pipeline(p, 66, ARCH_STAGES, ARCH_SHAPES, ARCH_SUM, ARCH_SKIP,
+                           ("*x*(*t*)", 54, -4), ("*ŝ*(*t*)", 54, 2))
+    out.extend(row)
     # the block, opened
     panel = under + 50
     out.append(f'<rect x="{left}" y="{panel}" width="{right - left}"'
                f' height="214" rx="12" fill="{p["panel"]}"/>')
-    heading = "Inside each dual-path block"
-    out.append(
-        _rich(left + 22, panel + 32, heading, 15.5, p["ink"], True, "start"))
-    out.append(
-        _rich(left + 30 + _text_width(heading, 15.5, bold=True),
-              panel + 32,
-              "· every sub-layer is residual",
-              15.5,
-              p["ink3"],
-              anchor="start"))
+    out.extend(
+        _heading(left + 22, panel + 32, "Inside each dual-path block",
+                 "· every sub-layer is residual", p))
     out.extend(_block_rows(left + 22, panel + 98, p))
-    y = panel + 214 + 36
-    for k, (lead, rest) in enumerate(ARCH_NOTES):
-        out.append(
-            _rich(left,
-                  y + 23 * k,
-                  f"**{lead}:** {rest}",
-                  14.5,
-                  p["ink2"],
-                  anchor="start"))
-    height = y + 23 * (len(ARCH_NOTES) - 1) + 22
-    return "\n".join([
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{ARCH_WIDTH}"'
-        f' height="{height:.0f}" viewBox="0 0 {ARCH_WIDTH} {height:.0f}"'
-        ' role="img" aria-label="Inworld Voice Isolator architecture">',
-        f"<desc>{html.escape(ARCH_DESC)}</desc>",
-        f'<rect width="100%" height="100%" fill="{p["bg"]}"/>',
-    ] + out + ["</svg>"])
+    # the vocals branch, beside the blocks
+    branch = panel + 214 + 14
+    out.append(f'<rect x="{left}" y="{branch}" width="{right - left}"'
+               f' height="132" rx="12" fill="{p["panel"]}"/>')
+    out.extend(
+        _heading(left + 22, branch + 32,
+                 "What the vocals policy adds to the offline checkpoint",
+                 "· the speech policies skip it · 12 s windows", p))
+    out.extend(_vocals_row(left + 22, branch + 84, p))
+    notes, height = _notes(left, branch + 132 + 36, ARCH_NOTES, p)
+    return _figure("Inworld Voice Isolator architecture", ARCH_DESC, height, p,
+                   out + notes)
 
 
 def write(path: str, text: str) -> None:

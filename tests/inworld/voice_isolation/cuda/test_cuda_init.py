@@ -15,6 +15,7 @@
 
 import subprocess
 import sys
+import types
 
 import torch
 
@@ -47,3 +48,17 @@ def test_rocm_takes_the_eager_code(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", "6.2")
 
     assert cuda.kernel("scan_kernel") is None
+
+
+def test_a_kernel_says_its_fusion_only_where_triton_asks():
+    asking = types.SimpleNamespace(knobs=types.SimpleNamespace(
+        language=types.SimpleNamespace(
+            fp_fusion_enabled=lambda requested: True)))
+    older = types.SimpleNamespace(knobs=types.SimpleNamespace(
+        language=types.SimpleNamespace()))
+    oldest = types.SimpleNamespace()
+
+    # said outright where a default is about to change under the kernels...
+    assert cuda.fusion(asking) == {"enable_fp_fusion": True}
+    # ...and an option an earlier Triton may not take is not passed to it
+    assert not cuda.fusion(older) and not cuda.fusion(oldest)

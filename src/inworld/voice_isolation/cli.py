@@ -17,6 +17,10 @@ A file input always writes its output (an existing output folder receives
 ``<stem>.wav``). Offline also writes ``<output-stem>_background.wav`` as the
 input minus the isolated voice. Both are float WAVs at the same sample rate
 and level. Directory inputs resume only when every requested output exists.
+
+``--policy`` picks the voices a checkpoint with the knob keeps. With
+``--policy vocals`` a stereo file stays stereo and the background is the
+accompaniment the checkpoint estimates.
 """
 
 import argparse
@@ -32,6 +36,7 @@ import torch
 
 from inworld.voice_isolation import audio as audio_lib
 from inworld.voice_isolation import isolator
+from inworld.voice_isolation import model as modeling
 from inworld.voice_isolation import registry
 
 _EXTS = (".wav", ".flac", ".mp3", ".ogg", ".opus")
@@ -43,14 +48,18 @@ _SWAP_CASE = str.maketrans(string.ascii_lowercase + string.ascii_uppercase,
 # default (one per core): the network is many small ops, and the threads spend
 # their time synchronising rather than computing
 _MACOS_CPU_THREADS = 2
+# elsewhere more threads help up to about this many and then stop: on a
+# 256-thread server the isolator is no faster on 128 threads than on 32
+_CPU_THREADS = 32
 
 
-def _limit_macos_cpu_threads(device):
-    """Caps PyTorch's CPU threads on macOS unless the user chose a count."""
-    if (sys.platform == "darwin" and device.type == "cpu" and
-            "OMP_NUM_THREADS" not in os.environ and
-            torch.get_num_threads() > _MACOS_CPU_THREADS):
-        torch.set_num_threads(_MACOS_CPU_THREADS)
+def _limit_cpu_threads(device):
+    """Caps PyTorch's CPU threads unless the user chose a count."""
+    if device.type != "cpu" or "OMP_NUM_THREADS" in os.environ:
+        return
+    limit = _MACOS_CPU_THREADS if sys.platform == "darwin" else _CPU_THREADS
+    if torch.get_num_threads() > limit:
+        torch.set_num_threads(limit)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -67,7 +76,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--background",
         help=("Offline, single-file input: background WAV path. The default"
               " is <output-stem>_background.wav. Both outputs are float WAVs"
-              " whose sum is the mono input at the output sample rate."),
+              " whose sum is the mono input at the output sample rate; with"
+              " --policy vocals the background is the estimated accompaniment"
+              " and the sum is close to the input, not equal to it."),
     )
     background.add_argument(
         "--no-background",
@@ -78,19 +89,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--model",
         default=registry.REPO_ID,
-        help=("The Hub repository inworld/voice-isolator (the default: --mode"
-              " picks its checkpoint), a registry name (voice-isolator-v1, or"
-              " voice-isolator-v1-realtime, which streams),"
-              " hf://<org>/<repo>/<file>[@<revision>], or a local checkpoint"
-              " (.safetensors / .pt)."),
+        help=("The Hub repository of a release (the default,"
+              f" {registry.REPO_ID}: --mode picks its checkpoint), a registry"
+              " name (voice-isolator-v1.5, or voice-isolator-v1-realtime,"
+              " which streams), hf://<org>/<repo>/<file>[@<revision>], or a"
+              " local checkpoint (.safetensors / .pt)."),
     )
     p.add_argument(
         "--mode",
         default="offline",
         choices=isolator.MODES,
         help=("offline: every frame sees its whole chunk (best quality, the"
-              " default; voice-isolator-v1). streaming: causal, as a live"
+              " default; voice-isolator-v1.5). streaming: causal, as a live"
               " stream runs (voice-isolator-v1-realtime)."),
+    )
+    p.add_argument(
+        "--policy",
+        default=None,
+        choices=(*modeling.SPEECH_POLICIES, modeling.VOCALS),
+        help=("Offline mode, for a checkpoint with the voice-policy knob"
+              " (voice-isolator-v1.5): the voices to keep. foreground (the"
+              " default): the main speaker. both: the people talking with"
+              " them too. vocals: the sung voices of a music recording, in"
+              " stereo when the input is, with the accompaniment as the"
+              " background."),
     )
     p.add_argument(
         "--lookahead",
@@ -141,6 +163,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=("Network precision: auto runs bf16 on a CUDA GPU, the precision"
               " the model was trained in, and float32 elsewhere (CPU, mps);"
               " the others force one."),
+    )
+    p.add_argument(
+        "--optimize",
+        action="store_true",
+        help=("Run the isolator through its faster kernels. On an NVIDIA GPU,"
+              " which runs Triton kernels already: in streaming mode, the"
+              " stream's blocks replayed as CUDA graphs where the stream"
+              " allows; offline, the kernels tuned to the checkpoint's"
+              " windows. On a CPU, offline: the"
+              " scans as C, compiled once with the system's C compiler."
+              " Several times faster; the output moves by rounding. Where"
+              " neither is there it changes nothing."),
+    )
+    p.add_argument(
+        "--no-fast-scan",
+        action="store_true",
+        help=("Keep the default Mamba scan on an NVIDIA GPU, and a stream's"
+              " default attention, where Triton kernels run otherwise."
+              " Several times slower offline, about half as fast in"
+              " streaming mode; the output is the default code's, bit for"
+              " bit."),
+    )
+    p.add_argument(
+        "--compile",
+        nargs="?",
+        const="default",
+        default=None,
+        metavar="MODE",
+        help=("Offline mode, for long jobs: --optimize, and compile the"
+              " isolator's blocks with torch.compile (MODE is its mode,"
+              " default: default). They compile for about a minute on the"
+              " first window."),
+    )
+    p.add_argument(
+        "--window-batch",
+        type=int,
+        default=None,
+        help=("Offline mode: windows of a long file the isolator renders per"
+              " forward (default: 1). More are a little faster on a GPU and"
+              " take that many times the memory."),
     )
     p.add_argument(
         "--offline-passes",
@@ -426,6 +488,23 @@ def _isolate(vi, x, sr, out_sr, args):
     return vi.isolate(x, sr, **kw)
 
 
+def _optimize(vi, args) -> None:
+    """Turns on the isolator's faster paths the options ask for."""
+    if args.mode != "offline":
+        if args.optimize:
+            vi.optimize_streaming()
+        return
+    if args.optimize or args.compile is not None:
+        if not vi.optimize_offline(window_batch=args.window_batch or 1,
+                                   compile_mode=args.compile):
+            print(
+                "No faster scan here (it needs Triton on an NVIDIA GPU, or a"
+                " C compiler on a CPU): the isolator runs as usual.",
+                flush=True)
+    elif args.window_batch is not None:
+        vi.model.window_batch = args.window_batch
+
+
 def main(argv: list[str] | None = None) -> int:
     """Isolates the requested audio and returns the command's exit status."""
     args = parse_args(sys.argv[1:] if argv is None else argv)
@@ -436,6 +515,17 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit("--output-sr must be positive, or 0 to keep the input rate.")
     if args.background and args.mode != "offline":
         sys.exit("--background is available only in offline mode.")
+    if args.policy and args.mode != "offline":
+        sys.exit("--policy is available only in offline mode.")
+    if args.mode != "offline" and (args.compile is not None or
+                                   args.window_batch is not None):
+        sys.exit("--compile and --window-batch are available only in offline"
+                 " mode.")
+    if args.window_batch is not None and args.window_batch < 1:
+        sys.exit("--window-batch must be at least 1.")
+    if args.no_fast_scan and (args.optimize or args.compile is not None):
+        sys.exit("--no-fast-scan keeps the default scan; --optimize and"
+                 " --compile ask for the faster one.")
     include_background = args.mode == "offline" and not args.no_background
     jobs, resume = _outputs(args.input, args.output, args.shard,
                             args.num_shards, include_background,
@@ -449,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     device = (torch.device(args.device)
               if args.device else isolator.default_device())
-    _limit_macos_cpu_threads(device)
+    _limit_cpu_threads(device)
     vi = isolator.VoiceIsolator.load(
         args.model,
         device=device,
@@ -460,19 +550,36 @@ def main(argv: list[str] | None = None) -> int:
         window_frames=args.window_frames,
         crossfade_frames=args.crossfade_frames,
         offline_passes=args.offline_passes,
+        fast_scan=False if args.no_fast_scan else None,
     )
+    if args.policy:
+        try:
+            vi.policy = args.policy
+        except ValueError as error:
+            sys.exit(f"--policy {args.policy}: {error}")
+    _optimize(vi, args)
+    vocals = vi.policy == modeling.VOCALS
     subtype = "FLOAT" if args.float32 else "PCM_16"
     t0, ok = time.time(), 0
     for i, (src, dst, background) in enumerate(todo):
         try:
-            x, sr = audio_lib.load_audio(src)
+            x, sr = audio_lib.load_audio(src, mono=not vocals)
             out_sr = sr if args.output_sr == 0 else args.output_sr
-            y = _isolate(vi, x, sr, out_sr, args)
-            if background is not None:
+            if vocals and background is not None:
+                y, accompaniment = vi.separate(
+                    x,
+                    sr,
+                    output_sample_rate=out_sr,
+                    chunk_seconds=args.chunk_seconds,
+                    overlap_seconds=args.overlap_seconds)
+                _save_pair(dst, background, y, accompaniment, out_sr)
+            elif background is not None:
+                y = _isolate(vi, x, sr, out_sr, args)
                 aligned = audio_lib.resample(x, sr, out_sr)
                 aligned = audio_lib.fit_length(aligned, y.shape[-1])
                 _save_pair(dst, background, y, aligned - y, out_sr)
             else:
+                y = _isolate(vi, x, sr, out_sr, args)
                 os.makedirs(os.path.dirname(os.path.abspath(dst)),
                             exist_ok=True)
                 audio_lib.save_audio(dst, y, out_sr, subtype=subtype)

@@ -52,6 +52,13 @@ SPEC_HEIGHT = 220
 # for its whole length: about a quarter of the audio's duration on a GPU.
 MAX_OFFLINE_SECONDS = 600
 MAX_UPLOAD_SIZE = "300mb"
+# The Offline tab's names for a voice-policy knob's positions, each with the
+# labels of the two outputs it gives (the kept voice and the rest).
+POLICIES = {
+    "foreground": ("Main speaker", "Isolated voice", "Background"),
+    "both": ("Everyone talking", "Isolated voices", "Background"),
+    "vocals": ("Vocals from music", "Vocals", "Accompaniment"),
+}
 # Gradio sizes its container to the content, so each tab would set its own
 # width; a fixed width keeps both tabs' edges in place. The Offline outputs
 # form one grid (players in a row, spectrograms in the next) so the three
@@ -84,7 +91,7 @@ CSS = """
    @keyframes there; the live panel's status dot animates with this one. */
 @keyframes breathe { 50% { box-shadow: 0 0 0 8px #75f1c508; } }
 #offline-grid { display: grid !important; gap: 16px;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: none; grid-auto-columns: minmax(0, 1fr);
   grid-template-rows: auto auto; grid-auto-flow: column;
   align-items: stretch !important; }
 #offline-grid > .column { display: contents !important; }
@@ -136,8 +143,8 @@ def model_name(spec: str, mode: str) -> str:
     picks the repository's checkpoint); any other checkpoint shows its file
     name.
     """
-    if spec == registry.REPO_ID:
-        return registry.MODE_MODELS[mode]
+    if spec in registry.GROUPS:
+        return registry.name_of(spec, mode)
     if spec in registry.MODELS or spec in registry.PINNED:
         return spec
     if spec.startswith(registry.HF_SCHEME):
@@ -274,17 +281,21 @@ def header_html(models: DemoModels | None = None) -> str:
             f"{badges}</div>")
 
 
-def mono_float(audio):
-    """Converts browser PCM to finite mono without normalizing its level."""
+def mono_float(audio, keep_stereo: bool = False):
+    """Converts browser PCM to finite mono without normalizing its level.
+
+    With ``keep_stereo`` a two-channel recording stays [samples, 2], as the
+    vocals policy takes it.
+    """
     rate, x = audio
     x = np.asarray(x)
     if x.dtype.kind in "iu":
         maximum = np.iinfo(x.dtype).max
         x = x.astype(np.float32) / maximum
     x = x.astype(np.float32)
-    if x.ndim == 2:
+    if x.ndim == 2 and not (keep_stereo and x.shape[1] == 2):
         x = x.mean(axis=1)
-    if x.ndim != 1 or not np.isfinite(x).all() or x.size == 0:
+    if x.ndim not in (1, 2) or not np.isfinite(x).all() or x.size == 0:
         raise gr.Error("Please provide a non-empty audio recording.")
     return rate, x
 
@@ -307,15 +318,19 @@ def _soxr_48k(x: np.ndarray, rate: int) -> np.ndarray:
 
 
 def to_48k(x: np.ndarray, rate: int) -> np.ndarray:
-    """Resamples mono float32 audio to 48 kHz as the library does.
+    """Resamples float32 audio to 48 kHz as the library does.
 
-    Rates for which ``needs_soxr`` go through soxr instead.
+    Mono [samples] or stereo [samples, 2]. Rates for which ``needs_soxr`` go
+    through soxr instead.
     """
     x = np.asarray(x, dtype=np.float32)
     if rate == SAMPLE_RATE:
         return x
     if needs_soxr(rate):
         return _soxr_48k(x, rate)
+    if x.ndim == 2:
+        return voice_isolation.resample(torch.from_numpy(x.T.copy()), rate,
+                                        SAMPLE_RATE).numpy().T.copy()
     return voice_isolation.resample(torch.from_numpy(x), rate,
                                     SAMPLE_RATE).numpy()
 
@@ -325,20 +340,27 @@ def spectrogram_png(wav, sr=SAMPLE_RATE):
 
     Audio at another rate is resampled to 48 kHz first (soxr: fast enough
     for a preview of any length), so every panel shares one frequency axis.
+    Mono [samples], or two channels [samples, 2] drawn as one picture.
     """
     wav = np.asarray(wav, dtype=np.float32)
     if sr != SAMPLE_RATE:
         wav = _soxr_48k(wav, sr)
+    channels = wav.T if wav.ndim == 2 else wav[None]
     size = 1024
-    wav = np.pad(wav, (0, max(0, size - len(wav))))
+    channels = np.pad(channels,
+                      ((0, 0), (0, max(0, size - channels.shape[-1]))))
+    count = channels.shape[-1]
     # At most 640 columns, regardless of the uploaded recording's duration.
     starts = np.linspace(0,
-                         len(wav) - size,
-                         min(640, max(1,
-                                      len(wav) // 256)),
+                         count - size,
+                         min(640, max(1, count // 256)),
                          dtype=int)
-    frames = wav[starts[:, None] + np.arange(size)] * np.hanning(size)
-    amplitude = np.abs(np.fft.rfft(frames, axis=1)) / (size / 2)
+    frames = channels[:, starts[:, None] + np.arange(size)] * np.hanning(size)
+    amplitude = np.abs(np.fft.rfft(frames, axis=-1))
+    # two channels show their mean energy: a mean of the samples would cancel
+    # what sits in opposite phase in the two
+    amplitude = (amplitude[0] if len(amplitude) == 1 else np.sqrt(
+        (amplitude**2).mean(axis=0))) / (size / 2)
     db = 20 * np.log10(np.maximum(amplitude, 1e-5))
     values = np.clip((db + 100) / 100, 0, 1)
     palette = np.array([[7, 13, 27], [44, 34, 99], [121, 53, 137],
@@ -354,7 +376,7 @@ def pcm16(wav) -> np.ndarray:
     return np.round(np.clip(wav, -1, 1) * 32767).astype(np.int16)
 
 
-def load_input(audio) -> tuple[int, np.ndarray]:
+def load_input(audio, keep_stereo: bool = False) -> tuple[int, np.ndarray]:
     """Decodes the Offline input to mono float32 at its own rate and level.
 
     ``audio`` is a file path, as the input delivers uploads, samples and
@@ -362,7 +384,8 @@ def load_input(audio) -> tuple[int, np.ndarray]:
     extensible headers included), FLAC, OGG and MP3 without converting them;
     other formats go through Gradio's decoder. Inputs longer than
     ``MAX_OFFLINE_SECONDS`` are refused before decoding where the header
-    says how long they are.
+    says how long they are. ``keep_stereo`` keeps a two-channel input as
+    [samples, 2].
     """
     if audio is None:
         raise gr.Error(
@@ -380,8 +403,8 @@ def load_input(audio) -> tuple[int, np.ndarray]:
                 raise gr.Error(
                     "This audio format could not be read.") from error
         audio = (rate, data)
-    rate, x = mono_float(audio)
-    _check_duration(x.size / rate)
+    rate, x = mono_float(audio, keep_stereo)
+    _check_duration(len(x) / rate)
     return rate, x
 
 
@@ -420,24 +443,38 @@ class LatestRequests:
 
 def run_offline(audio,
                 models: DemoModels,
-                superseded: abc.Callable[[], bool] | None = None):
+                superseded: abc.Callable[[], bool] | None = None,
+                policy: str | None = None):
     """Isolates a recording once and derives its aligned background residual.
 
-    A request ``superseded`` by the time the model is free returns no change.
+    ``policy`` first moves the offline model's voice-policy knob, for a
+    checkpoint that has one. At ``vocals`` a stereo recording stays stereo
+    and the second output is the accompaniment the model estimates; at the
+    other policies it is the input less the voice. A request ``superseded``
+    by the time the model is free returns no change.
     """
-    rate, x = load_input(audio)
+    vocals = policy == "vocals"
+    rate, x = load_input(audio, keep_stereo=vocals)
     if rate != SAMPLE_RATE and needs_soxr(rate):
         x, rate = to_48k(x, rate), SAMPLE_RATE
     start = time.perf_counter()
     with models.offline_lock:
         if superseded is not None and superseded():
             return (gr.skip(),) * 5
-        voice = models.offline.isolate(x, rate, output_sample_rate=48000)
-    aligned = to_48k(x, rate)
-    if voice.shape != aligned.shape:
-        raise gr.Error(
-            "The isolated voice and input must have the same length.")
-    background = aligned - voice
+        if policy is not None:
+            models.offline.policy = policy
+        if vocals:
+            voice, background = models.offline.separate(
+                x, rate, output_sample_rate=48000)
+        else:
+            voice = models.offline.isolate(x, rate, output_sample_rate=48000)
+            background = None
+    if background is None:
+        aligned = to_48k(x, rate)
+        if voice.shape != aligned.shape:
+            raise gr.Error(
+                "The isolated voice and input must have the same length.")
+        background = aligned - voice
     seconds = len(voice) / 48000
     elapsed = time.perf_counter() - start
     device = describe_device(models.offline.device).name
@@ -462,6 +499,38 @@ def input_changed(audio):
     return image, None, None, None, None, ""
 
 
+def policy_changed(policy):
+    """Clears the Offline outputs and names them for another voice policy."""
+    _, voice_label, rest_label = POLICIES[policy]
+    return (gr.update(value=None, label=voice_label), None,
+            gr.update(value=None, label=rest_label), None, "")
+
+
+def example_rows(examples: example_audio.Examples,
+                 policies: list[str]) -> tuple[list[list], bool]:
+    """The sample picker's rows, and whether they set the policy.
+
+    A row is the sample's audio alone until some sample asks for a policy;
+    then every row also sets the page's policy, and a sample that asks for
+    none, or for one this checkpoint does not offer, sets the page's default,
+    the first policy.
+
+    Raises:
+        ValueError: A sample asks for a policy the demo does not know.
+    """
+    asked = [policy for policy in examples.policies if policy is not None]
+    unknown = sorted(set(asked) - set(POLICIES))
+    if unknown:
+        raise ValueError(
+            f"Unknown policy in the samples' manifest: "
+            f"{', '.join(unknown)} (one of {', '.join(POLICIES)}).")
+    if not (policies and asked):
+        return [list(row) for row in examples.rows], False
+    rows = [[*row, policy if policy in policies else policies[0]]
+            for row, policy in zip(examples.rows, examples.policies)]
+    return rows, True
+
+
 def _auth(spec):
     """'user:password' -> (user, password); None when empty."""
     if not spec:
@@ -480,22 +549,40 @@ def build_demo(models: DemoModels,
     controller = online.Online(models.realtime, models.realtime_lock,
                                realtime_device.name)
     latest = LatestRequests()
+    policies = [p for p in POLICIES if p in models.offline.policies]
 
     def isolate_offline(audio, request: gr.Request):
         return run_offline(audio, models, superseded=latest.begin(request))
 
+    def isolate_offline_at(audio, policy, request: gr.Request):
+        return run_offline(audio,
+                           models,
+                           superseded=latest.begin(request),
+                           policy=policy)
+
+    intro = ("Upload or record audio, then isolate the voice and"
+             f" background. Model: `{models.offline_name}`, the"
+             " offline model. It reads each window of audio whole,"
+             " before and after every moment, for the best quality.")
+    if policies:
+        intro += (" Choose what it keeps: the main speaker, everyone"
+                  " talking, or the vocals of a song, in stereo, with the"
+                  " accompaniment beside them.")
+    intro += " The Online tab runs a different model."
     with gr.Blocks(title="Inworld Voice Isolator",
                    analytics_enabled=False,
                    delete_cache=(600, 3600)) as demo:
         gr.HTML(header_html(models))
         with gr.Tabs(elem_id="studio-tabs"):
             with gr.Tab("Offline", id="offline"):
-                gr.Markdown(
-                    "Upload or record audio, then isolate the voice and"
-                    f" background. Model: `{models.offline_name}`, the"
-                    " offline model. It reads each window of audio whole,"
-                    " before and after every moment, for the best quality."
-                    " The Online tab runs a different model.")
+                gr.Markdown(intro)
+                policy = None
+                if policies:
+                    choices = [(POLICIES[p][0], p) for p in policies]
+                    policy = gr.Radio(choices=choices,
+                                      value=policies[0],
+                                      label="Keep",
+                                      elem_id="offline-policy")
                 # The file as uploaded, unconverted: load_input decodes it.
                 inp = gr.Audio(sources=["upload", "microphone"],
                                type="filepath",
@@ -504,14 +591,17 @@ def build_demo(models: DemoModels,
                                render=False,
                                elem_id="offline-input")
                 if examples and examples.rows:
+                    # A sample may set the policy with its audio (the
+                    # samples folder's manifest.json).
+                    rows, with_policy = example_rows(examples, policies)
                     with gr.Column(variant="panel"):
                         gr.Markdown("### Samples")
-                        picker = gr.Examples(examples=examples.rows,
-                                             inputs=inp,
-                                             label=None,
-                                             example_labels=examples.labels,
-                                             examples_per_page=max(
-                                                 10, len(examples.rows)))
+                        picker = gr.Examples(
+                            examples=rows,
+                            inputs=[inp, policy] if with_policy else inp,
+                            label=None,
+                            example_labels=examples.labels,
+                            examples_per_page=max(10, len(rows)))
                         picker.dataset.show_label = False
                 with gr.Row(elem_id="offline-grid"):
                     with gr.Column():
@@ -552,12 +642,24 @@ def build_demo(models: DemoModels,
                                 elem_id="offline-run")
                 info = gr.Markdown("")
                 outputs = [out, spec_out, background, spec_background, info]
-                isolation = btn.click(isolate_offline,
-                                      inputs=inp,
-                                      outputs=outputs,
-                                      concurrency_id="offline-model",
-                                      concurrency_limit=1,
-                                      api_name="isolate_offline")
+                isolation = btn.click(
+                    isolate_offline_at if policy else isolate_offline,
+                    inputs=[inp, policy] if policy else inp,
+                    outputs=outputs,
+                    concurrency_id="offline-model",
+                    concurrency_limit=1,
+                    api_name="isolate_offline")
+                if policy:
+                    # Another policy's result would sit under this one's
+                    # labels: changing it clears the outputs, and cancels an
+                    # isolation in flight, as a new input does.
+                    policy.change(policy_changed,
+                                  inputs=policy,
+                                  outputs=outputs,
+                                  cancels=[isolation],
+                                  concurrency_id="offline-preview",
+                                  concurrency_limit=4,
+                                  api_name=False)
                 # A new input cancels this browser's isolation in flight, so
                 # its stale result cannot land after the outputs were
                 # cleared; the preview itself never waits for the model.
@@ -673,6 +775,8 @@ def main():
                      "and examples cache directories.")
         try:
             examples = example_audio.load_examples(directory)
+            # a policy the demo does not know is refused before any model loads
+            example_rows(examples, list(POLICIES))
         except ValueError as error:
             ap.error(str(error))
     if "OMP_NUM_THREADS" not in os.environ:
@@ -684,8 +788,8 @@ def main():
     offline_device = describe_device(models.offline.device)
     realtime_device = describe_device(models.realtime.device)
     print(
-        f"Offline ready on {offline_device.name} ({offline_device.detail}); "
-        f"online ready on {realtime_device.name} ({realtime_device.detail}).",
+        f"Offline ready on {offline_device.name} ({offline_device.detail});"
+        f" online ready on {realtime_device.name} ({realtime_device.detail}).",
         flush=True)
     demo = build_demo(models, examples)
     _, local_url, share_url = demo.launch(

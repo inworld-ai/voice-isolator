@@ -19,7 +19,11 @@ names the model (registry name or path, overridable with
 VOICE_ISOLATION_GOLDEN_MODEL), the mode (``offline`` or ``streaming`` with
 ``lookahead_frames``), the window, the tolerance and, for a fixture rendered
 through the reference's stateful runner, ``runner`` with its ``block_frames``
-and the piece sizes pushed. Output parity is skipped when the model is absent;
+and the piece sizes pushed. A fixture of a checkpoint with the voice-policy
+knob names the ``policy`` it was rendered at; one rendered at the vocals
+policy also holds ``expected_rest.npy``, the accompaniment, and may have a
+stereo input, both arrays then being [2, samples]. Output parity is skipped
+when the model is absent;
 input reproducibility and fixture hashes are checked without model weights.
 """
 
@@ -114,6 +118,10 @@ def test_fixture_files_match_their_recorded_hashes(meta_path):
             hashlib.sha256(
                 (directory / "expected.npy").read_bytes()).hexdigest(),
     }
+    rest = directory / "expected_rest.npy"
+    if rest.exists() or "expected_rest_sha256" in meta:
+        actual["expected_rest_sha256"] = hashlib.sha256(
+            rest.read_bytes()).hexdigest()
 
     assert actual == {key: meta[key] for key in actual}
 
@@ -143,28 +151,37 @@ def test_reference_signal_rejects_silence_and_half_level(meta_path):
 def test_golden_parity(meta_path):
     d = os.path.dirname(meta_path)
     meta = json.load(open(meta_path, encoding="utf-8"))
+    policy = meta.get("policy")
     vi = isolator.VoiceIsolator.load(
         _model_path(meta),
         device="cpu",
         precision=meta.get("precision", "fp32"),
         mode=meta.get("mode", "offline"),
         lookahead_frames=int(meta.get("lookahead_frames", 0)),
+        policy=policy,
     )
-    x, sr = audio_lib.load_audio(os.path.join(d, "input.wav"))
+    # the vocals policy alone keeps the channels of a stereo input
+    x, sr = audio_lib.load_audio(os.path.join(d, "input.wav"),
+                                 mono=policy != "vocals")
+    window = dict(chunk_seconds=meta.get("chunk_seconds"),
+                  overlap_seconds=meta.get("overlap_seconds"))
+    rendered = {}
     if meta.get("runner"):
         assert sr == vi.sample_rate
-        y = _stream(vi, x, meta["runner"])
+        rendered["expected.npy"] = _stream(vi, x, meta["runner"])
+    elif os.path.exists(os.path.join(d, "expected_rest.npy")):
+        rendered["expected.npy"], rendered["expected_rest.npy"] = vi.separate(
+            x, sr, output_sample_rate=48000, **window)
     else:
-        y = vi.isolate(
-            x,
-            sr,
-            output_sample_rate=48000,
-            chunk_seconds=meta.get("chunk_seconds"),
-            overlap_seconds=meta.get("overlap_seconds"),
-        )
-    expected = torch.from_numpy(np.load(os.path.join(d, "expected.npy")))
-    # the whole render, sample for sample: a truncated output is a failure
-    assert len(y) == len(
-        expected), f"{len(y)} samples, expected {len(expected)}"
-    err = (y - expected).abs().max().item()
-    assert err <= meta.get("tolerance", 1e-4), f"max abs error {err}"
+        rendered["expected.npy"] = vi.isolate(x,
+                                              sr,
+                                              output_sample_rate=48000,
+                                              **window)
+    for name, y in rendered.items():
+        expected = torch.from_numpy(np.load(os.path.join(d, name)))
+        # the whole render, sample for sample: a truncated output is a failure
+        assert y.shape == expected.shape, (
+            f"{name}: {tuple(y.shape)}, expected {tuple(expected.shape)}")
+        err = (y - expected).abs().max().item()
+        assert err <= meta.get("tolerance",
+                               1e-4), f"{name}: max abs error {err}"

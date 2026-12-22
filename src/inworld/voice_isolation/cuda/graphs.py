@@ -25,7 +25,8 @@ copied into. A block of a size seen before replays its graph (one per block
 size and per one or two lanes); a new size runs once directly first, so a
 one-off block, a flush's for one, is never recorded.
 
-The output equals ``streaming.Stream``'s with the same arguments: the
+A graphed stream always runs the Triton kernels, so its output equals that
+of a ``streaming.Stream`` with ``cuda_kernels`` and the same arguments: the
 stream's arithmetic is unchanged, and the empty slots attention now skips
 contribute nothing. Windowed streams on CUDA only, with Triton 3 and the
 fused attention's head sizes; the plain stream compacts its cache, which a
@@ -83,10 +84,11 @@ class _Mamba:
 class GraphedStream(streaming.Stream):
     """``streaming.Stream`` with every repeated block replayed as a graph.
 
-    Takes the arguments of ``streaming.Stream``; needs a CUDA model, windowed
-    attention (``window_frames`` and ``crossfade_frames``) whose lanes fit
-    the cache, Triton 3 and a head size the fused attention takes. Each
-    stream records its own graphs, the first time a block size repeats.
+    Takes the arguments of ``streaming.Stream`` and always runs its
+    ``cuda_kernels``; needs a CUDA model, windowed attention
+    (``window_frames`` and ``crossfade_frames``) whose lanes fit the cache,
+    Triton 3 and a head size the fused attention takes. Each stream records
+    its own graphs, the first time a block size repeats.
 
     Raises:
         ValueError: When the stream cannot be graphed.
@@ -94,6 +96,7 @@ class GraphedStream(streaming.Stream):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self.cuda_kernels = True
         config = self.model.config
         if self._audio.device.type != "cuda":
             raise ValueError("CUDA graphs need the model on a CUDA device.")

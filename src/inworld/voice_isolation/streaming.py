@@ -213,8 +213,11 @@ def _attend_lane_fused(fused, state: _AttentionState, cache: _AttentionCache,
     state.end += qkv.shape[1]
 
 
-def _attend(block: modeling.DualPathAttention, features: torch.Tensor,
-            states: list, cache: _AttentionCache) -> torch.Tensor:
+def _attend(block: modeling.DualPathAttention,
+            features: torch.Tensor,
+            states: list,
+            cache: _AttentionCache,
+            kernels: bool = False) -> torch.Tensor:
     """One attention block over the new frames [batch, bands, frames, width].
 
     ``features`` stacks one batch per lane in ``states``. Each new frame sees
@@ -222,7 +225,9 @@ def _attend(block: modeling.DualPathAttention, features: torch.Tensor,
     block's keys up to itself; a checkpoint's attention window bounds each
     query exactly as in training. Rotary positions are relative, so a key
     rotated at its slot needs no rotating again. Only the attention itself
-    runs lane by lane; every layer around it runs once for all of them.
+    runs lane by lane; every layer around it runs once for all of them. With
+    ``kernels`` each lane's attention runs as the fused CUDA kernel where it
+    takes the block.
     """
     time_block = block.time_transformer
     attn = time_block.attn
@@ -230,7 +235,7 @@ def _attend(block: modeling.DualPathAttention, features: torch.Tensor,
     rows = features.reshape(batch * bands, frames, width)
     qkv = attn.qkv(time_block.norm1(rows)).view(batch * bands, frames, 3,
                                                 attn.num_heads, attn.head_dim)
-    fused = _fused_attention(qkv)
+    fused = _fused_attention(qkv) if kernels else None
     if fused is not None:
         output = rows.new_empty(batch * bands, frames, width, dtype=qkv.dtype)
         for state, part, out in zip(states, qkv.chunk(len(states)),
@@ -395,10 +400,13 @@ def _packed_bands(model: modeling.VoiceIsolatorNetwork) -> _PackedBands:
     return cached[1]
 
 
-def _time_mamba(mamba: modeling.BidirectionalMamba, inputs: torch.Tensor,
-                states: list) -> torch.Tensor:
+def _time_mamba(mamba: modeling.BidirectionalMamba,
+                inputs: torch.Tensor,
+                states: list,
+                kernels: bool = False) -> torch.Tensor:
     """The time Mamba at its streaming position: the forward scan carried,
-    each lane's state for its own rows of ``inputs``."""
+    each lane's state for its own rows of ``inputs``; with ``kernels`` the
+    scan runs as the Triton kernel on CUDA."""
     if len(states) == 1:
         carried = states[0].carried
     elif states[0].carried is None:
@@ -407,7 +415,7 @@ def _time_mamba(mamba: modeling.BidirectionalMamba, inputs: torch.Tensor,
         carried = tuple(
             torch.cat(parts)
             for parts in zip(*(state.carried for state in states)))
-    forward, carried = mamba.forward_blocks(inputs, carried)
+    forward, carried = mamba.forward_blocks(inputs, carried, kernels=kernels)
     if len(states) == 1:
         states[0].carried = carried
     else:
@@ -421,15 +429,18 @@ def _time_mamba(mamba: modeling.BidirectionalMamba, inputs: torch.Tensor,
             torch.cat((forward + inputs, torch.zeros_like(inputs)), dim=-1)))
 
 
-def _scan(block: modeling.DualPathMamba, features: torch.Tensor,
-          states: list) -> torch.Tensor:
-    """One dual-path Mamba block over the new frames of every lane's batch."""
+def _scan(block: modeling.DualPathMamba,
+          features: torch.Tensor,
+          states: list,
+          kernels: bool = False) -> torch.Tensor:
+    """One dual-path Mamba block over the new frames of every lane's batch;
+    with ``kernels`` both of its scans run as the Triton kernel on CUDA."""
     batch, bands, frames, width = features.shape
     rows = features.reshape(batch * bands, frames, width)
-    time = rows + _time_mamba(block.time_mamba, rows, states)
+    time = rows + _time_mamba(block.time_mamba, rows, states, kernels)
     frequency = time.view(batch, bands, frames, width).permute(0, 2, 1, 3)
     frequency = frequency.reshape(batch * frames, bands, width)
-    frequency = frequency + block.freq_mamba(frequency)
+    frequency = frequency + block.freq_mamba(frequency, kernels=kernels)
     return frequency.view(batch, frames, bands, width).permute(0, 2, 1, 3)
 
 
@@ -493,6 +504,15 @@ class Stream:
        context never exceeds ``window_frames + crossfade_frames`` frames, so
        a cache at or above that is a no-op and a smaller one bounds further,
        with the plain stream's dependence on the pushes.
+
+    ``cuda_kernels`` (False here; ``VoiceIsolator.stream`` turns it on where
+    the GPU has the kernels) runs a CUDA stream's Mamba scans and time
+    attention as Triton kernels (``cuda.scan_kernel``,
+    ``cuda.attention_kernel``), one launch each where the default code
+    launches several small operations per frame. The output then equals the
+    default code's to float32 rounding, or to a bfloat16 rounding under
+    bfloat16. Off CUDA, without Triton, or for a block a kernel does not
+    take, that part runs the default code.
     """
 
     def __init__(
@@ -504,6 +524,7 @@ class Stream:
         lengths: list[int] | None = None,
         window_frames: int | None = None,
         crossfade_frames: int | None = None,
+        cuda_kernels: bool = False,
     ) -> None:
         if model.offline:
             raise ValueError(
@@ -523,6 +544,7 @@ class Stream:
         self.n_fft, self.hop = config.n_fft, config.hop_length
         self.sample_rate = config.sample_rate
         self.autocast_dtype = autocast_dtype
+        self.cuda_kernels = cuda_kernels
         self.states = [
             _AttentionState()
             if isinstance(block, modeling.DualPathAttention) else _MambaState()
@@ -632,9 +654,10 @@ class Stream:
         for index, block in enumerate(self.model.blocks):
             states = [lane[index] for lane in lanes]
             if isinstance(block, modeling.DualPathAttention):
-                features = _attend(block, features, states, self._attention)
+                features = _attend(block, features, states, self._attention,
+                                   self.cuda_kernels)
             else:
-                features = _scan(block, features, states)
+                features = _scan(block, features, states, self.cuda_kernels)
             if film is not None:
                 features = features * (1 + film[index, 0]) + film[index, 1]
         return features

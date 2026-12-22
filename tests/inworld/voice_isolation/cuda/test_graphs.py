@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The graphed stream against the plain one."""
+"""The graphed stream against the stream with its kernels."""
 
 # pylint: disable=protected-access
 import pytest
@@ -51,8 +51,8 @@ def _run(stream, clip, sizes):
 @pytest.mark.parametrize("autocast", [None, torch.bfloat16])
 @pytest.mark.parametrize("batch", [1, 3])
 @pytest.mark.parametrize("sizes", [(64,), (37, 101, 5)])
-def test_the_graphed_stream_equals_the_plain_one(tiny, monkeypatch, autocast,
-                                                 batch, sizes):
+def test_the_graphed_stream_equals_the_kernels_one(tiny, monkeypatch, autocast,
+                                                   batch, sizes):
     _cuda_or_skip()
     # with mamba_ssm, the plain stream's first scan, which carries no state,
     # would run through it: equal to the Triton scan to rounding, not exactly
@@ -65,7 +65,7 @@ def test_the_graphed_stream_equals_the_plain_one(tiny, monkeypatch, autocast,
     graphed = graphs.GraphedStream(model, **kw)
     out = _run(graphed, clip, sizes)
 
-    plain = _run(streaming.Stream(model, **kw), clip, sizes)
+    plain = _run(streaming.Stream(model, cuda_kernels=True, **kw), clip, sizes)
     assert graphed._graphs, "no block was replayed as a graph"
     assert len(graphed.boundaries) > 2
     assert out.shape == plain.shape == clip.shape
@@ -85,7 +85,7 @@ def test_the_isolator_streams_through_graphs(tiny, monkeypatch):
     session = isolator.stream(cuda_graphs=True, **WINDOWS)
     out = _run(session, clip, (64,))
 
-    plain = _run(isolator.stream(**WINDOWS), clip, (64,))
+    plain = _run(isolator.stream(cuda_kernels=True, **WINDOWS), clip, (64,))
     assert isinstance(session, graphs.GraphedStream) and session._graphs
     assert torch.equal(out, plain)
 

@@ -24,8 +24,99 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  approval:
+    name: approval to run imported outside code
+    # Only the import App opens verified branches after reproducing the
+    # approved public change. Bind that event to the actual private head.
+    # Reopens and later pushes still require independent human review.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.head_ref, 'oss-import/') &&
+      !(github.server_url != 'https://github.com' &&
+        github.event.action == 'opened' && github.event.sender.id == 195 &&
+        github.event.sender.type == 'Bot' && github.event.pull_request.user.id == 195 &&
+        github.event.pull_request.base.ref == 'main' &&
+        startsWith(github.head_ref, 'oss-import/verified-') &&
+        endsWith(github.head_ref, format('-{0}', github.event.pull_request.head.sha)))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: outside-contribution
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Require the import bot to open the PR or a fresh push
+        # A human opening or reopening a PR may differ from the last pusher.
+        # 195 is the user ID of the import bot on the development server.
+        # Fail inside the job because a skipped approval lets CI proceed.
+        env:
+          PR_ACTION: ${{ github.event.action }}
+          SENDER_ID: ${{ github.event.sender.id }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+        run: |
+          if [[ "$PR_ACTION" == synchronize ||
+                ( "$PR_ACTION" == opened && "$SENDER_TYPE" == Bot && "$SENDER_ID" == 195 ) ]]; then
+            exit 0
+          fi
+          echo "::error::Push a new commit with an Imported-by trailer to restart imported PR checks."
+          exit 1
+      - name: The environment requires a reviewer
+        # An environment without reviewers, or one GitHub created on first
+        # use, approves nothing: fail instead of running the code unreviewed.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+        run: |
+          export GH_HOST="${GITHUB_SERVER_URL#https://}"
+          reviewers=$(gh api "repos/${GITHUB_REPOSITORY}/environments/outside-contribution" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers" and .prevent_self_review == true)] | length')
+          if ! [ "${reviewers:-0}" -ge 1 ] 2>/dev/null; then
+            echo "::error::outside-contribution must require independent review"
+            exit 1
+          fi
+      - name: The reviewer did not run the import
+        # The import commit names who ran it in an Imported-by trailer; a
+        # missing or second trailer fails, as does an approval by that person.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ENTERPRISE_TOKEN: ${{ github.token }}
+          SENDER: ${{ github.event.sender.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          export GH_HOST="${GITHUB_SERVER_URL#https://}"
+          recovery="Push a new commit with your Imported-by trailer and have another reviewer approve the new run."
+          importers=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}" \
+            --jq '.commit.message | split("\n") | map(select(startswith("Imported-by: "))) | .[]')
+          if [ "$(printf '%s' "${importers}" | grep -c .)" != 1 ]; then
+            echo "::error::${HEAD_SHA} needs exactly one Imported-by trailer. ${recovery}"
+            exit 1
+          fi
+          importer=$(printf '%s' "${importers#Imported-by: }" | tr '[:upper:]' '[:lower:]')
+          approvers=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/approvals" \
+            --jq '.[] | select(.state == "approved") | .user.login | ascii_downcase')
+          if [ -z "${approvers}" ]; then
+            echo "::error::no approval recorded for this run"
+            exit 1
+          fi
+          # The event sender is authenticated by GitHub. A trailer alone
+          # cannot establish who pushed a manual reconciliation.
+          if [[ -z "$SENDER" ]] || grep -ixFq -- "$SENDER" <<< "$approvers"; then
+            echo "::error::The PR event sender cannot approve this run."
+            exit 1
+          fi
+          if printf '%s\n' "${approvers}" | grep -qxF -- "${importer}"; then
+            echo "::error::${importer} ran the import and cannot approve it. ${recovery}"
+            exit 1
+          fi
+
   tests:
     name: tests (Python ${{ matrix.python }})
+    needs: approval
+    # Ordinary PRs and verified openings skip manual approval.
+    if: >-
+      !cancelled() &&
+      (needs.approval.result == 'success' || needs.approval.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -33,7 +124,7 @@ jobs:
       matrix:
         python: ["3.10", "3.12"]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -69,10 +160,15 @@ jobs:
 
   wheel:
     name: distribution contents and installation outside the checkout
+    needs: approval
+    # Ordinary PRs and verified openings skip manual approval.
+    if: >-
+      !cancelled() &&
+      (needs.approval.result == 'success' || needs.approval.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -191,7 +287,7 @@ jobs:
 
       - name: Stage validated distributions
         if: inputs.release
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: python-distributions
           path: dist/
@@ -200,10 +296,15 @@ jobs:
 
   style:
     name: style and tracked-file hygiene
+    needs: approval
+    # Ordinary PRs and verified openings skip manual approval.
+    if: >-
+      !cancelled() &&
+      (needs.approval.result == 'success' || needs.approval.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false

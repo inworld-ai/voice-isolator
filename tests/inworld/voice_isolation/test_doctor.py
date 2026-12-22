@@ -46,6 +46,10 @@ def on_cpu(monkeypatch):
     monkeypatch.setattr(isolator, "default_device", lambda: torch.device("cpu"))
 
 
+# what the doctor's options name by default: the models --full fetches
+DEFAULT_MODELS = ("voice-isolator-v1.5", "voice-isolator-v1-realtime")
+
+
 def _lines(capsys):
     return capsys.readouterr().out.strip().splitlines()
 
@@ -64,8 +68,10 @@ def test_default_level_without_weights_is_ready_and_succeeds(
     assert status == 0
     assert lines[-1] == ("Ready to install weights: run voice-isolate-doctor"
                          " --full")
-    assert ("INFO  voice-isolator-v1: not downloaded yet; run with --full"
-            in lines)
+    for name in DEFAULT_MODELS:
+        assert f"INFO  {name}: not downloaded yet; run with --full" in lines
+    # a release that --full does not fetch gets no line: it could never clear
+    assert not any(" voice-isolator-v1:" in line for line in lines)
     assert not any(line.startswith("FAIL") for line in lines)
     assert any(line.startswith("INFO  torch: torch ") for line in lines)
 
@@ -108,11 +114,12 @@ def test_the_device_line_names_the_device_inference_picks(
 @pytest.mark.parametrize("matches", [True, False])
 def test_cached_weights_are_checked_against_the_registry(
         tmp_path, on_cpu, monkeypatch, capsys, matches):
-    cached = tmp_path / "denoiser.safetensors"
+    cached = tmp_path / "weights.safetensors"
     cached.write_bytes(b"weights")
     digest = hashlib.sha256(b"weights" if matches else b"other").hexdigest()
-    entry = dict(registry.MODELS["voice-isolator-v1"], sha256=digest)
-    monkeypatch.setattr(registry, "MODELS", {"voice-isolator-v1": entry})
+    for name in DEFAULT_MODELS:
+        monkeypatch.setitem(registry.MODELS, name,
+                            dict(registry.MODELS[name], sha256=digest))
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache",
                         lambda *args, **kwargs: str(cached))
 
@@ -121,16 +128,55 @@ def test_cached_weights_are_checked_against_the_registry(
     lines = _lines(capsys)
     if matches:
         assert status == 0
-        assert f"OK    voice-isolator-v1: cached at {cached}" in lines
+        for name in DEFAULT_MODELS:
+            assert f"OK    {name}: cached at {cached}" in lines
         assert lines[-1].startswith("Ready: run voice-isolate-doctor --full")
     else:
         assert status == 1
-        assert (f"FAIL  voice-isolator-v1: checksum mismatch: delete {cached}"
-                " and run again") in lines
-        assert lines[-1] == "1 problem: see the FAIL lines above"
+        for name in DEFAULT_MODELS:
+            assert (f"FAIL  {name}: checksum mismatch: delete {cached}"
+                    " and run again") in lines
+        assert lines[-1] == "2 problems: see the FAIL lines above"
 
 
-def test_full_runs_both_given_checkpoints_and_is_all_set(
+def test_a_release_the_options_do_not_name_is_left_alone(
+        tmp_path, tiny_ckpt, on_cpu, monkeypatch, capsys):
+    stale = tmp_path / "denoiser.safetensors"
+    stale.write_bytes(b"not the released file")
+    v1 = registry.MODELS["voice-isolator-v1"]
+
+    def only_a_stale_v1(repo_id, filename, revision=None):
+        del revision
+        if (repo_id, filename) == (v1["repo_id"], v1["filename"]):
+            return str(stale)
+        return None
+
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache",
+                        only_a_stale_v1)
+
+    by_default = doctor.main([])
+    default_lines = _lines(capsys)
+    named = doctor.main(["--offline-model", "voice-isolator-v1"])
+    named_lines = _lines(capsys)
+    local = doctor.main(["--offline-model", tiny_ckpt])
+    local_lines = _lines(capsys)
+
+    assert by_default == 0
+    assert not any(" voice-isolator-v1:" in line for line in default_lines)
+    assert named == 1
+    assert (f"FAIL  voice-isolator-v1: checksum mismatch: delete {stale}"
+            " and run again") in named_lines
+    assert not any(" voice-isolator-v1.5:" in line for line in named_lines)
+    # a local file has no cached copy to check
+    assert local == 0
+    assert [
+        line.split(":")[0].split()[-1]
+        for line in local_lines
+        if "not downloaded yet" in line
+    ] == list(DEFAULT_MODELS[1:])
+
+
+def test_full_runs_every_given_checkpoint_and_is_all_set(
         tiny_ckpt, empty_cache, capsys):
 
     status = doctor.main([
@@ -145,14 +191,74 @@ def test_full_runs_both_given_checkpoints_and_is_all_set(
                          f" (torch {torch.__version__})")
 
 
+@pytest.mark.parametrize("runs, said", [
+    (True, ", Triton scan"),
+    (False, ", default scan (the Triton scan did not run here)"),
+])
+def test_full_says_which_scan_the_offline_model_ran(tiny_ckpt, empty_cache,
+                                                    monkeypatch, capsys,
+                                                    recwarn, triton_here, runs,
+                                                    said):  # pylint: disable=unused-argument
+    monkeypatch.delenv(isolator.FAST_SCAN_ENV, raising=False)
+    if not runs:
+
+        def broken(self, x, backwards):
+            raise RuntimeError("no C compiler")
+
+        monkeypatch.setattr(isolator.modeling.Mamba, "_forward_fast", broken)
+
+    status = doctor.main([
+        "--full", "--device", "cpu", "--offline-model", tiny_ckpt,
+        "--online-model", tiny_ckpt
+    ])
+
+    lines = _lines(capsys)
+    assert status == 0
+    # the offline model's line says it; the streaming model's has no scan to
+    # name
+    assert f"OK    {tiny_ckpt}: loads and runs on cpu{said}" in lines
+    assert f"OK    {tiny_ckpt}: loads and runs on cpu" in lines
+    assert not [w for w in recwarn if w.category is RuntimeWarning]
+
+
+@pytest.mark.parametrize("runs, said", [
+    (True, ", Triton kernels"),
+    (False, ", default code (the Triton kernels did not run here)"),
+])
+def test_full_says_whether_the_stream_ran_the_kernels(tiny_ckpt, empty_cache,
+                                                      monkeypatch, capsys,
+                                                      recwarn, runs, said):
+    monkeypatch.delenv(isolator.FAST_SCAN_ENV, raising=False)
+    scan = isolator.modeling.scan
+
+    def kernel(*args, **_):
+        if not runs:
+            raise RuntimeError("no C compiler")
+        return scan.selective_scan(*args)
+
+    monkeypatch.setattr(scan, "triton_available", lambda u, a: True)
+    monkeypatch.setattr(scan, "triton_kernel", lambda: kernel)
+
+    status = doctor.main([
+        "--full", "--device", "cpu", "--offline-model", tiny_ckpt,
+        "--online-model", tiny_ckpt
+    ])
+
+    lines = _lines(capsys)
+    assert status == 0
+    assert any(
+        line.startswith(f"OK    {tiny_ckpt}: loads and runs on cpu") and
+        line.endswith(said) for line in lines)
+    assert not [w for w in recwarn if w.category is RuntimeWarning]
+
+
 @pytest.mark.parametrize(
     "cause, message",
     [
         (_hub_error(hub_errors.RepositoryNotFoundError),
-         "inworld/voice-isolator is not reachable: pass --offline-model and"
-         " --online-model with local .safetensors files"),
-        (_hub_error(hub_errors.GatedRepoError),
-         "inworld/voice-isolator is not reachable"),
+         "{repo} is not reachable: pass --offline-model and --online-model"
+         " with local .safetensors files"),
+        (_hub_error(hub_errors.GatedRepoError), "{repo} is not reachable"),
         (hub_errors.LocalEntryNotFoundError("connection error"),
          "cannot reach huggingface.co: check the network, or pass a local"
          " file"),
@@ -175,9 +281,13 @@ def test_full_names_why_the_released_weights_could_not_be_fetched(
     lines = _lines(capsys)
     failed = [line for line in lines if line.startswith("FAIL")]
     assert status == 1
-    assert [line.split(": ", 1)[0] for line in failed
-           ] == ["FAIL  voice-isolator-v1", "FAIL  voice-isolator-v1-realtime"]
-    assert all(message in line for line in failed)
+    assert [line.split(": ", 1)[0] for line in failed] == [
+        "FAIL  voice-isolator-v1.5", "FAIL  voice-isolator-v1-realtime"
+    ]
+    # each line names the repository its own model comes from
+    for line, repo in zip(
+            failed, ("inworld/voice-isolator-v1.5", "inworld/voice-isolator")):
+        assert message.format(repo=repo) in line
     assert lines[-1] == "2 problems: see the FAIL lines above"
 
 

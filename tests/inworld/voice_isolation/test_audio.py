@@ -109,3 +109,58 @@ def test_saved_audio_gets_the_permissions_of_any_new_file(tmp_path, umask):
     audio_lib.save_audio(str(path), torch.zeros(100), 48000)
 
     assert oct(stat.S_IMODE(path.stat().st_mode)) == oct(0o666 & ~umask)
+
+
+def test_two_channels_are_kept_in_either_layout():
+    stereo = np.stack([np.ones(100, np.float32), -np.ones(100, np.float32)])
+
+    first, first_came_last = audio_lib.to_stereo(stereo)
+    last, last_came_last = audio_lib.to_stereo(stereo.T)
+
+    assert torch.equal(first, torch.from_numpy(stereo)) and not first_came_last
+    assert torch.equal(last, first) and last_came_last
+
+
+def test_other_layouts_become_mono_as_to_mono_makes_them():
+    torch.manual_seed(0)
+    three = torch.randn(3, 50)
+    pcm = (torch.randn(2, 50) * 1000).to(torch.int16)
+
+    for audio in (torch.linspace(-0.5, 0.5, 50), three, three.T):
+        got, came_last = audio_lib.to_stereo(audio)
+        assert torch.equal(got, audio_lib.to_mono(audio)) and not came_last
+    assert torch.equal(audio_lib.to_stereo(pcm)[0], pcm.float() / 32768)
+    with pytest.raises(ValueError):
+        audio_lib.to_stereo(np.zeros((2, 3, 4), np.float32))
+
+
+def test_a_stereo_file_keeps_its_channels_when_asked(tmp_path):
+    left = torch.sin(torch.linspace(0, 100, 2400)) * 0.5
+    stereo = torch.stack((left, -0.5 * left))
+    path = str(tmp_path / "stereo.wav")
+
+    audio_lib.save_audio(path, stereo, 24000, subtype="FLOAT")
+
+    kept, sr = audio_lib.load_audio(path, mono=False)
+    mixed, _ = audio_lib.load_audio(path)
+    assert sr == 24000 and sf.info(path).channels == 2
+    assert torch.equal(kept, stereo)
+    assert torch.allclose(mixed, stereo.mean(0), atol=1e-7)
+    audio_lib.save_audio(path, stereo.T, 24000, subtype="FLOAT")
+    assert torch.equal(audio_lib.load_audio(path, mono=False)[0], stereo)
+    audio_lib.save_audio(path, left, 24000, subtype="FLOAT")
+    assert audio_lib.load_audio(path, mono=False)[0].shape == (2400,)
+
+
+def test_audio_with_no_more_samples_than_channels_reads_time_first():
+    square = torch.tensor([[1.0, 3.0], [5.0, 9.0]])
+    column = torch.tensor([[1.0], [5.0]])
+
+    stereo, channels_last = audio_lib.to_stereo(square)
+
+    # the shape cannot tell [2, 2] apart: it is two samples of two channels
+    assert torch.equal(audio_lib.to_mono(square), torch.tensor([2.0, 7.0]))
+    assert channels_last and torch.equal(stereo, square.T)
+    # and [2, 1] is two samples of one channel, not one sample of two
+    assert torch.equal(audio_lib.to_mono(column), torch.tensor([1.0, 5.0]))
+    assert torch.equal(audio_lib.to_stereo(column)[0], torch.tensor([1.0, 5.0]))

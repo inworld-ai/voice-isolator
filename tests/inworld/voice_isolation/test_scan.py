@@ -112,6 +112,27 @@ def test_gradients_flow_through_the_scan_as_through_the_recurrence(monkeypatch):
         assert torch.allclose(g, w, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.parametrize("tracked",
+                         ["u", "delta", "a", "b", "c", "d", "z", "state"])
+def test_an_input_tracked_alone_gets_the_recurrence_gradient(
+        tracked, monkeypatch):
+    monkeypatch.setattr(scan, "BLOCK", 5)
+    kw = _inputs(2, 23, 5, 4, seed=5)
+    kw["state"] = torch.randn(2, 5, 4)
+    leaf = kw[tracked].requires_grad_(True)
+
+    def grad(scan_fn):
+        leaf.grad = None
+        y, h = scan_fn(**kw)
+        (y.sum() + h.sum()).backward()
+        return leaf.grad.clone()
+
+    got = grad(scan.selective_scan)
+    want = grad(scan.selective_scan_reference)
+
+    assert torch.allclose(got, want, atol=1e-4, rtol=1e-4)
+
+
 def _metal_or_skip():
     if not torch.backends.mps.is_available():
         pytest.skip("the Metal scan runs on Apple's GPU")
@@ -178,6 +199,33 @@ def test_the_mamba_module_carries_its_convolution_and_state():
     assert torch.allclose(tail2, tail, atol=1e-5) and torch.allclose(
         state2, state, atol=1e-5)
     assert tail.shape == (2, 16, 2)
+
+
+def test_the_fast_path_convolves_and_scans_as_the_default_either_way():
+    torch.manual_seed(0)
+    mamba = model.Mamba(8, 4, 3, 2).eval()
+    with torch.no_grad():
+        for p in mamba.parameters():
+            p.add_(torch.randn_like(p) * 0.1)
+    x = torch.randn(2, 25, 8)
+    with torch.inference_mode():
+        whole, _ = mamba(x)
+        reversed_whole = mamba(x.flip(1))[0].flip(1)
+
+        mamba.fast_scan = True
+        fast, fast_state = mamba(x, fast=True)
+        fast_backwards, _ = mamba(x, fast=True, backwards=True)
+        first, carried = mamba(x[:, :9])
+        second, _ = mamba(x[:, 9:], carried)
+
+    # the fast path is for whole clips: it returns no state to carry
+    assert fast_state is None
+    assert torch.allclose(fast, whole, atol=1e-5)
+    assert torch.allclose(fast_backwards, reversed_whole, atol=1e-5)
+    assert not torch.allclose(fast_backwards, whole, atol=1e-3)
+    assert torch.allclose(torch.cat([first, second], 1), whole, atol=1e-5)
+    with pytest.raises(ValueError, match="backwards"):
+        mamba(x[:, 9:], carried, backwards=True)
 
 
 def test_the_two_sided_block_is_causal_only_when_streaming():

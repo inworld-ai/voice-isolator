@@ -47,6 +47,25 @@ MODELS = {
             ("Voice Isolator v1 for live audio, 48 kHz: streaming only, keeps"
              " the foreground voice, look-ahead 0, 20 or 40 ms."),
     },
+    # pinned to the Hub commit that holds the file
+    "voice-isolator-v1.5": {
+        "repo_id":
+            "inworld/voice-isolator-v1.5",
+        "filename":
+            "denoiser.safetensors",
+        "sha256":
+            "1cd585365e4a1666c8ea6b016eaabf083bba4bf580ba97ef1f44965e0c890744",
+        "revision":
+            "050a26bd6e837e264cdb59c79eeb1c588beea74b",
+        "stage":
+            1,
+        "description":
+            ("Voice Isolator v1.5 for recorded audio, 48 kHz: offline only,"
+             " with a voice-policy knob. foreground keeps the main speaker,"
+             " both keeps the people talking with them too, vocals keeps the"
+             " sung voices of a music recording, in stereo, beside the"
+             " accompaniment."),
+    },
 }
 
 # the weights the published v0 board rows were rendered from (their render
@@ -88,13 +107,23 @@ PINNED = {
 }
 
 HF_SCHEME = "hf://"
-# the Hub repository of the released models names them all, and the inference
-# mode picks its checkpoint
-REPO_ID = "inworld/voice-isolator"
-MODE_MODELS = {
-    "offline": "voice-isolator-v1",
-    "streaming": "voice-isolator-v1-realtime"
+# a Hub repository of released models names a group of them, and the
+# inference mode picks the group's checkpoint. A group is a release: it keeps
+# its checkpoints, so code that names one keeps its output across package
+# versions. Streaming has one released model, which every group shares.
+GROUPS = {
+    "inworld/voice-isolator": {
+        "offline": "voice-isolator-v1",
+        "streaming": "voice-isolator-v1-realtime"
+    },
+    "inworld/voice-isolator-v1.5": {
+        "offline": "voice-isolator-v1.5",
+        "streaming": "voice-isolator-v1-realtime"
+    },
 }
+# the group loaded when no model is named: the newest release
+REPO_ID = "inworld/voice-isolator-v1.5"
+MODE_MODELS = GROUPS[REPO_ID]
 
 
 def parse_hf(spec: str) -> tuple[str, str, str | None]:
@@ -112,6 +141,20 @@ def parse_hf(spec: str) -> tuple[str, str, str | None]:
     return "/".join(parts[:2]), "/".join(parts[2:]), revision or None
 
 
+def name_of(spec: str, mode: str = "offline") -> str:
+    """The model a spec names: a group's checkpoint for ``mode``, else ``spec``.
+
+    Raises:
+        ValueError: ``spec`` is a group and ``mode`` is not one of its modes.
+    """
+    group = GROUPS.get(spec)
+    if group is None:
+        return spec
+    if mode not in group:
+        raise ValueError(f"mode must be one of {tuple(group)}, got {mode!r}.")
+    return group[mode]
+
+
 def sha256_file(path: str) -> str:
     """Returns the sha256 of a file, read in 16 MiB blocks."""
     digest = hashlib.sha256()
@@ -124,22 +167,19 @@ def sha256_file(path: str) -> str:
 def resolve(name_or_path: str, mode: str = "offline") -> str:
     """Returns a local file for a released model, an ``hf://`` spec or a path.
 
-    The repository id, ``inworld/voice-isolator``, names the released models
-    and ``mode`` picks its checkpoint: ``voice-isolator-v1`` offline and
-    ``voice-isolator-v1-realtime`` for streaming. A registry name picks one
-    directly, whatever the mode. Both come first: they download the pinned
-    file from the Hub and verify its sha256; a name whose file is not released
-    yet is refused, and a Hub failure says to load the file by its path.
+    A repository id in ``GROUPS`` names a group of released models and
+    ``mode`` picks its checkpoint: for ``inworld/voice-isolator``,
+    ``voice-isolator-v1`` offline and ``voice-isolator-v1-realtime`` for
+    streaming. A registry name picks one directly, whatever the mode. Both
+    come first: they download the pinned file from the Hub and verify its
+    sha256; a name whose file is not released yet is refused, and a Hub
+    failure says to load the file by its path.
     ``hf://<org>/<repo>/<file>[@<revision>]`` downloads any Hub file (no
     checksum: pin a revision instead). Anything else that exists on disk is
     returned as is; a local file that shares a registry name is loaded by its
     path (``./voice-isolator-v1``).
     """
-    if name_or_path == REPO_ID:
-        if mode not in MODE_MODELS:
-            raise ValueError(
-                f"mode must be one of {tuple(MODE_MODELS)}, got {mode!r}.")
-        name_or_path = MODE_MODELS[mode]
+    name_or_path = name_of(name_or_path, mode)
     entry = MODELS.get(name_or_path) or PINNED.get(name_or_path)
     if entry is not None:
         if not entry["sha256"]:
@@ -179,4 +219,4 @@ def resolve(name_or_path: str, mode: str = "offline") -> str:
         return name_or_path
     raise ValueError(
         f"'{name_or_path}' is neither a local file, an hf:// spec, nor a known "
-        f"model ({REPO_ID}, {', '.join(sorted(MODELS))}).")
+        f"model ({', '.join(GROUPS)}, {', '.join(sorted(MODELS))}).")

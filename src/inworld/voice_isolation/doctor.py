@@ -15,10 +15,11 @@
 
 The default level reads only this machine: versions, the device inference
 would use and the weights already in the Hugging Face cache. ``--full`` also
-fetches both released models (or the given checkpoints) and runs half a second
-of silence through each. Every line carries a level, OK, INFO, WARN or FAIL,
-and the report ends with one summary line; the exit status is 1 when any line
-failed. ``--json`` prints the same report as one JSON object.
+fetches the released models (or the given checkpoints), the offline and the
+streaming one, and runs half a second of silence through each. Every line
+carries a level, OK, INFO, WARN or FAIL, and the report ends with one summary
+line; the exit status is 1 when any line failed. ``--json`` prints the same
+report as one JSON object.
 
 Running this module imports the package, so it cannot diagnose an install that
 failed; it reports the versions an install produced.
@@ -30,6 +31,7 @@ import importlib.util
 import json
 import platform
 import sys
+import warnings
 
 import numpy as np
 import torch
@@ -66,7 +68,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--full",
         action="store_true",
-        help=("Also fetch both models (downloading them on first use) and run"
+        help=("Also fetch the models (downloading them on first use) and run"
               " half a second of silence through each."),
     )
     p.add_argument(
@@ -74,7 +76,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=registry.REPO_ID,
         help=("With --full: the offline checkpoint, as a registry name, an"
               " hf:// location or a local file (default: the released"
-              " voice-isolator-v1)."),
+              " voice-isolator-v1.5)."),
     )
     p.add_argument(
         "--online-model",
@@ -137,10 +139,19 @@ def _cached_path(entry: dict) -> str | None:
     return found if isinstance(found, str) else None
 
 
-def _cache_checks() -> tuple[list[Check], bool]:
-    """Checks each released model's cached file; also says whether all are."""
+def _cache_checks(names: list[str]) -> tuple[list[Check], bool]:
+    """Checks the cached file of each released model among ``names``, the
+    models ``--full`` would fetch; also says whether all are cached.
+
+    A release the options do not name is left alone: nothing here downloads
+    it, so its line could never clear.
+    """
     checks, all_cached = [], True
-    for name, entry in registry.MODELS.items():
+    released = registry.MODELS | registry.PINNED
+    for name in dict.fromkeys(names):
+        entry = released.get(name)
+        if entry is None:
+            continue
         if not entry["sha256"]:
             checks.append(Check(INFO, name, "not released yet"))
             continue
@@ -177,7 +188,9 @@ def _hub_failure(name: str, spec: str, error: Exception) -> str:
         if spec.startswith(registry.HF_SCHEME):
             return ("not reachable: check the location and your access to it,"
                     " or pass a local .safetensors file")
-        return (f"{registry.REPO_ID} is not reachable: pass --offline-model and"
+        entry = (registry.MODELS | registry.PINNED).get(name, {})
+        repo = entry.get("repo_id", registry.REPO_ID)
+        return (f"{repo} is not reachable: pass --offline-model and"
                 " --online-model with local .safetensors files")
     # what the Hub client raises when it has no connection and no cached copy
     if isinstance(cause, hub_errors.LocalEntryNotFoundError):
@@ -186,27 +199,47 @@ def _hub_failure(name: str, spec: str, error: Exception) -> str:
     return f"could not fetch {spec}: {cause or error}"
 
 
-def _run_model(path: str, mode: str, device: torch.device) -> None:
-    """Loads a checkpoint and runs half a second of silence through it."""
+def _run_model(path: str, mode: str, device: torch.device) -> str:
+    """Loads a checkpoint and runs half a second of silence through it.
+
+    Returns what to add to the model's line where the device has the Triton
+    kernels: which scan an offline isolator ran, or whether a stream ran the
+    kernels. Nothing otherwise.
+    """
     silence = np.zeros(voice_isolation.SR // 2, dtype=np.float32)
     if mode == "offline":
         model = isolator.VoiceIsolator.load(path, device=device, mode=mode)
-        model.isolate(silence, voice_isolation.SR)
-        return
+        kernel = model.model.fast_scan == "triton"
+        with warnings.catch_warnings():
+            # a kernel that does not run is this line's news, said below
+            warnings.simplefilter("ignore", RuntimeWarning)
+            model.isolate(silence, voice_isolation.SR)
+        if not kernel:
+            return ""
+        if model.model.fast_scan == "triton":
+            return ", Triton scan"
+        return ", default scan (the Triton scan did not run here)"
     model = isolator.VoiceIsolator.load(
         path,
         device=device,
         mode=mode,
         lookahead_frames=STREAM_LOOKAHEAD_FRAMES)
-    session = model.stream(window_frames=STREAM_WINDOW_FRAMES,
-                           crossfade_frames=STREAM_CROSSFADE_FRAMES)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        session = model.stream(window_frames=STREAM_WINDOW_FRAMES,
+                               crossfade_frames=STREAM_CROSSFADE_FRAMES)
     session.push(silence)
     session.flush()
+    if session.cuda_kernels:
+        return ", Triton kernels"
+    if any("Triton kernels did not run" in str(w.message) for w in caught):
+        return ", default code (the Triton kernels did not run here)"
+    return ""
 
 
 def _model_check(spec: str, mode: str, device: torch.device) -> Check:
     """Fetches one model and runs it; reports it under its release name."""
-    name = registry.MODE_MODELS[mode] if spec == registry.REPO_ID else spec
+    name = registry.name_of(spec, mode)
     try:
         path = registry.resolve(spec, mode)
     # RuntimeError: a released model; OSError: the Hub's own error, raised
@@ -216,22 +249,22 @@ def _model_check(spec: str, mode: str, device: torch.device) -> Check:
     except ValueError as error:
         return Check(FAIL, name, str(error))
     try:
-        _run_model(path, mode, device)
+        scan = _run_model(path, mode, device)
     # any failure to load or run is reported as this model's FAIL line
     except Exception as error:  # pylint: disable=broad-exception-caught
         hint = "" if device.type == "cpu" else ": try --device cpu"
         return Check(FAIL, name, f"failed on {device}: {error}{hint}")
-    return Check(OK, name, f"loads and runs on {device}")
+    return Check(OK, name, f"loads and runs on {device}{scan or ''}")
 
 
 def _summary(checks: list[Check], full: bool, all_cached: bool,
-             names: tuple[str, str], device: torch.device) -> str:
+             names: list[str], device: torch.device) -> str:
     failed = sum(check.level == FAIL for check in checks)
     if failed:
         noun = "problem" if failed == 1 else "problems"
         return f"{failed} {noun}: see the FAIL lines above"
     if full:
-        return (f"All set: {names[0]} and {names[1]} on {device}"
+        return (f"All set: {' and '.join(names)} on {device}"
                 f" (torch {torch.__version__})")
     if not all_cached:
         return "Ready to install weights: run voice-isolate-doctor --full"
@@ -245,16 +278,13 @@ def diagnose(args: argparse.Namespace) -> tuple[list[Check], str]:
     checks = _environment()
     checks.append(_device_check(device, chosen=args.device is not None))
     checks.append(_kernels_check())
-    cache, all_cached = _cache_checks()
+    models = ((args.offline_model, "offline"), (args.online_model, "streaming"))
+    names = [registry.name_of(spec, mode) for spec, mode in models]
+    cache, all_cached = _cache_checks(names)
     checks.extend(cache)
-    names = []
-    for spec, mode in ((args.offline_model, "offline"), (args.online_model,
-                                                         "streaming")):
-        names.append(registry.MODE_MODELS[mode] if spec ==
-                     registry.REPO_ID else spec)
-        if args.full:
-            checks.append(_model_check(spec, mode, device))
-    return checks, _summary(checks, args.full, all_cached, tuple(names), device)
+    if args.full:
+        checks.extend(_model_check(spec, mode, device) for spec, mode in models)
+    return checks, _summary(checks, args.full, all_cached, names, device)
 
 
 def main(argv: list[str] | None = None) -> int:

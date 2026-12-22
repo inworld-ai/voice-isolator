@@ -9,7 +9,15 @@ generator and test code use this repository's
 [Apache-2.0 license](../../LICENSE).
 
 The same 3-second input is used by `offline_3s` and `realtime_stream_3s`; the same
-11-second input is used by `offline_11s` and `realtime_stream_11s`.
+11-second input is used by `offline_11s` and `realtime_stream_11s`. The `v1.5_*`
+fixtures render `voice-isolator-v1.5` at each of its voice policies: `foreground`
+over the 11-second input, `both` and `vocals` over the 3-second one, and `vocals`
+again over `3s-stereo`, the recording's first three seconds on the left and the
+three after them on the right. The
+vocals fixtures also hold `expected_rest.npy`, the accompaniment.
+`v1.5_vocals-windows_3s-stereo` renders that stereo input once more in 2-second
+windows overlapping by half a second: the release's own 12-second vocals window
+holds the other vocals fixtures whole, and this one stitches two windows.
 [`generate_inputs.py`](generate_inputs.py) copies the first 3 seconds for the
 short input and pads the complete recording with silence to 11 seconds for the
 long input. It copies PCM16 samples without resampling or changing their level.

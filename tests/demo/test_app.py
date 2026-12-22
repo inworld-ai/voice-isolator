@@ -312,6 +312,100 @@ def test_custom_examples_show_only_listed_audio(models, example_directory):
     assert any(item["type"] == "dataset" for item in demo.config["components"])
 
 
+def _picker(demo):
+    """The sample picker's rows and the components picking one sets."""
+    dataset = next(
+        item for item in demo.config["components"] if item["type"] == "dataset")
+    ids = {
+        item["id"]: item["props"].get("elem_id")
+        for item in demo.config["components"]
+    }
+    click = next(event for event in demo.config["dependencies"] if any(
+        target[0] == dataset["id"] for target in event["targets"]))
+    return dataset["props"], [ids[output] for output in click["outputs"]]
+
+
+def _presets(directory):
+    """A song that asks for the vocals policy, and a voice that asks for
+    none."""
+    sf.write(directory / "a_song.flac", np.zeros((4800, 2)), 48000)
+    (directory / "manifest.json").write_text(json.dumps([
+        {
+            "file": "a_song.flac",
+            "label": "A song",
+            "policy": "vocals"
+        },
+        {
+            "file": "synthetic_silence.wav",
+            "label": "A voice"
+        },
+    ]),
+                                             encoding="utf-8")
+    return example_audio.load_examples(directory)
+
+
+def test_a_sample_sets_the_policy_it_asks_for(vocal_models, example_directory):
+    examples = _presets(example_directory)
+
+    rows, with_policy = app.example_rows(examples,
+                                         ["foreground", "both", "vocals"])
+    without_vocals, _ = app.example_rows(examples, ["foreground", "both"])
+    props, targets = _picker(app.build_demo(vocal_models, examples))
+
+    song, voice = (str(example_directory / name)
+                   for name in ("a_song.flac", "synthetic_silence.wav"))
+    # a sample that names no policy sets the page's first, and so does one
+    # whose policy the checkpoint does not offer
+    assert with_policy
+    assert rows == [[song, "vocals"], [voice, "foreground"]]
+    assert without_vocals == [[song, "foreground"], [voice, "foreground"]]
+    assert props["sample_labels"] == ["A song", "A voice"]
+    assert [sample[1] for sample in props["samples"]
+           ] == ["vocals", "foreground"]
+    assert targets == ["offline-input", "offline-policy"]
+
+
+def test_a_page_without_the_knob_takes_a_sample_s_audio_alone(
+        models, example_directory):
+    examples = _presets(example_directory)
+
+    props, targets = _picker(app.build_demo(models, examples))
+
+    assert targets == ["offline-input"]
+    assert all(len(sample) == 1 for sample in props["samples"])
+
+
+def test_samples_that_ask_for_nothing_set_the_audio_alone(
+        vocal_models, example_directory):
+    examples = example_audio.load_examples(example_directory)
+
+    _, targets = _picker(app.build_demo(vocal_models, examples))
+
+    assert targets == ["offline-input"]
+
+
+def test_a_sample_cannot_ask_for_a_policy_the_demo_does_not_know(
+        example_directory, monkeypatch, capsys):
+    (example_directory / "manifest.json").write_text(json.dumps([{
+        "file": "synthetic_silence.wav",
+        "policy": "vocal"
+    }]),
+                                                     encoding="utf-8")
+    examples = example_audio.load_examples(example_directory)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["app.py", "--examples", str(example_directory)])
+
+    with pytest.raises(ValueError, match="Unknown policy.*vocal"):
+        app.example_rows(examples, ["foreground"])
+    # the command refuses it before any model loads
+    with mock.patch.object(app, "load_models") as load:
+        with pytest.raises(SystemExit):
+            app.main()
+    load.assert_not_called()
+    assert "Unknown policy" in capsys.readouterr().err
+
+
 def test_offline_downloads_keep_levels_and_input_changes_clear_results(
         models, tmp_path, monkeypatch):
     monkeypatch.setenv("GRADIO_TEMP_DIR", str(tmp_path / "cache"))
@@ -353,8 +447,8 @@ def test_offline_downloads_keep_levels_and_input_changes_clear_results(
         cleared = asyncio.run(demo.process_api(change["id"], [None]))["data"]
 
     assert changed[0] is not None
-    assert changed[1:] == [None, None, None, None, ""]
-    assert cleared == [None, None, None, None, None, ""]
+    assert changed[1:] == [None] * 4 + [""]
+    assert cleared == [None] * 5 + [""]
 
 
 @pytest.mark.parametrize("bundled", [True, False])
@@ -650,7 +744,7 @@ def test_an_unusable_input_still_clears_the_previous_results(tmp_path):
     with mock.patch.object(app.gr, "Warning", autospec=True) as warning:
         cleared = app.input_changed(str(path))
 
-    assert cleared == (None, None, None, None, None, "")
+    assert cleared == (None,) * 5 + ("",)
     warning.assert_called_once()
 
 
@@ -712,3 +806,117 @@ def test_a_newer_request_supersedes_only_its_own_browsers():
 
     assert first() and not second()
     assert other()
+
+
+@pytest.fixture(name="vocal_models")
+def policy_models(tiny):
+    """An offline network with the voice-policy knob and the vocals branch."""
+    offline = voice_isolation.VoiceIsolator(tiny.vocals(),
+                                            device="cpu",
+                                            precision="fp32",
+                                            mode="offline")
+    realtime = voice_isolation.VoiceIsolator(tiny.identity(),
+                                             device="cpu",
+                                             precision="fp32",
+                                             mode="streaming",
+                                             lookahead_frames=2,
+                                             block_frames=4)
+    return app.DemoModels(offline, realtime)
+
+
+def test_the_vocals_policy_keeps_stereo_and_returns_the_accompaniment(
+        vocal_models):
+    rng = np.random.default_rng(0)
+    stereo = (0.1 * rng.standard_normal((9600, 2))).astype(np.float32)
+    offline = vocal_models.offline
+    offline.policy = "vocals"
+    vocals, accompaniment = offline.separate(stereo,
+                                             48000,
+                                             output_sample_rate=48000)
+    offline.policy = "foreground"
+
+    voice, _, rest, _, _ = app.run_offline((48000, stereo),
+                                           vocal_models,
+                                           policy="vocals")
+
+    assert offline.policy == "vocals"
+    assert voice[1].shape == rest[1].shape == (9600, 2)
+    np.testing.assert_array_equal(voice[1], app.pcm16(vocals))
+    np.testing.assert_array_equal(rest[1], app.pcm16(accompaniment))
+
+
+def test_a_speech_policy_mixes_down_and_moves_the_knob(vocal_models):
+    rng = np.random.default_rng(1)
+    stereo = (0.1 * rng.standard_normal((9600, 2))).astype(np.float32)
+    mono = stereo.mean(axis=1)
+    offline = vocal_models.offline
+    offline.policy = "both"
+    expected = offline.isolate(mono, 48000, output_sample_rate=48000)
+    offline.policy = "vocals"
+
+    voice, _, background, _, _ = app.run_offline((48000, stereo),
+                                                 vocal_models,
+                                                 policy="both")
+
+    assert offline.policy == "both"
+    np.testing.assert_array_equal(voice[1], app.pcm16(expected))
+    np.testing.assert_array_equal(background[1], app.pcm16(mono - expected))
+
+
+def test_a_checkpoint_with_the_knob_offers_its_policies(vocal_models):
+    demo = app.build_demo(vocal_models)
+    events = demo.config["dependencies"]
+    radio = next(item for item in demo.config["components"]
+                 if item["props"].get("elem_id") == "offline-policy")
+    click = next(
+        event for event in events if event["api_name"] == "isolate_offline")
+    # Gradio adds the cancellation as a second event on the same trigger
+    changes = [
+        event for event in events
+        if any(target[0] == radio["id"] and target[1] == "change"
+               for target in event["targets"])
+    ]
+
+    assert [value for _, value in radio["props"]["choices"]
+           ] == ["foreground", "both", "vocals"]
+    assert radio["props"]["value"] == "foreground"
+    assert radio["id"] in click["inputs"]
+    assert demo.fns[changes[0]["id"]].fn is app.policy_changed
+    assert any(click["id"] in event["cancels"] for event in changes)
+
+
+def test_a_checkpoint_without_the_knob_offers_no_policy(models):
+    demo = app.build_demo(models)
+
+    assert not any(item["props"].get("elem_id") == "offline-policy"
+                   for item in demo.config["components"])
+
+
+@pytest.mark.parametrize("policy, labels", [
+    ("foreground", ("Isolated voice", "Background")),
+    ("both", ("Isolated voices", "Background")),
+    ("vocals", ("Vocals", "Accompaniment")),
+])
+def test_another_policy_clears_and_renames_the_outputs(policy, labels):
+    voice, voice_image, rest, rest_image, info = app.policy_changed(policy)
+
+    assert (voice["label"], rest["label"]) == labels
+    assert voice["value"] is None and rest["value"] is None
+    assert (voice_image, rest_image, info) == (None, None, "")
+
+
+def test_a_stereo_spectrogram_shows_what_opposite_phase_would_cancel():
+    rate = 48000
+    tone = (0.3 *
+            np.sin(2 * np.pi * 3000 * np.arange(rate // 2) / rate)).astype(
+                np.float32)
+
+    opposite = app.spectrogram_png(np.stack((tone, -tone), axis=1))
+    same = app.spectrogram_png(np.stack((tone, tone), axis=1))
+    mono = app.spectrogram_png(tone)
+    silent = app.spectrogram_png(np.zeros_like(tone))
+
+    assert opposite.shape == mono.shape
+    assert np.abs(opposite.astype(int) - mono.astype(int)).max() <= 1
+    assert np.abs(same.astype(int) - mono.astype(int)).max() <= 1
+    assert np.abs(mono.astype(int) - silent.astype(int)).max() > 100

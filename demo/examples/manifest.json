@@ -1,0 +1,77 @@
+[
+  {
+    "file": "01_voice_over_loud_music.flac",
+    "label": "Voice over loud music",
+    "policy": "foreground"
+  },
+  {
+    "file": "02_heavy_traffic_impacts.flac",
+    "label": "Heavy traffic + impacts",
+    "policy": "foreground"
+  },
+  {
+    "file": "03_loud_hum_and_static.flac",
+    "label": "Loud hum + static",
+    "policy": "foreground"
+  },
+  {
+    "file": "04_crowd_street_babble.flac",
+    "label": "Crowd babble",
+    "policy": "foreground"
+  },
+  {
+    "file": "05_wind_announcer.flac",
+    "label": "Strong wind",
+    "policy": "foreground"
+  },
+  {
+    "file": "06_laughter_in_street_noise.flac",
+    "label": "Laughter preserved",
+    "policy": "foreground"
+  },
+  {
+    "file": "07_two_speakers_overlap.flac",
+    "label": "Two speakers (try policy)",
+    "policy": "foreground"
+  },
+  {
+    "file": "08_song_rock_band_stereo.flac",
+    "label": "Rock band (stereo)",
+    "policy": "vocals"
+  },
+  {
+    "file": "09_song_indie_rock_stereo.flac",
+    "label": "Indie rock 48 kHz (stereo)",
+    "policy": "vocals"
+  },
+  {
+    "file": "10_song_duet_tamil_stereo.flac",
+    "label": "Tamil duet (stereo)",
+    "policy": "vocals"
+  },
+  {
+    "file": "11_instrumental_only_stereo.flac",
+    "label": "Instrumental only (stereo)",
+    "policy": "vocals"
+  },
+  {
+    "file": "12_noisy_dull_spanish.flac",
+    "label": "Noisy + dull (Spanish)",
+    "policy": "foreground"
+  },
+  {
+    "file": "13_crowd_bandlimited_12khz.flac",
+    "label": "Crowd + 12 kHz cutoff",
+    "policy": "foreground"
+  },
+  {
+    "file": "14_hall_echo_plus_crash.flac",
+    "label": "Crash in a hall (echo kept)",
+    "policy": "foreground"
+  },
+  {
+    "file": "15_concert_hall_echo.flac",
+    "label": "Concert hall echo (kept)",
+    "policy": "foreground"
+  }
+]

@@ -19,16 +19,22 @@ per-frame factors prepared a block of frames at a time. The same function
 serves whole clips and a stream's few new frames, which pass the state they
 carry. When the ``mamba_ssm`` kernels are installed and the audio is on a
 GPU, a whole clip's scan runs through them instead; the result is the same to
-float32 rounding. Every other scan on an NVIDIA GPU, a stream's carried one
-included, runs as one Triton kernel (``cuda.scan_kernel``) when Triton is
-installed. On Apple's GPU (``mps``) every scan runs as one Metal
+float32 rounding. A caller that passes ``use_triton`` runs the scan on an
+NVIDIA GPU as one Triton kernel (``cuda.scan_kernel``) instead, a stream's
+carried scan included, when Triton is installed, as it is with PyTorch's CUDA
+builds on Linux; without it every scan keeps the paths above, so the default
+output does not change. On Apple's GPU (``mps``) every scan runs as one Metal
 kernel compiled on first use: each thread keeps one channel's state in
 registers, where the plain recurrence would write every frame's state to
-memory and spend several GPU operations per frame.
+memory and spend several GPU operations per frame. A caller that passes
+``use_c`` runs a CPU scan as compiled C (``c_scan``) where the system has a
+C compiler; without it, as without the flag, the CPU scan keeps the plain
+recurrence.
 """
 
 import torch
 
+from inworld.voice_isolation import c_scan
 from inworld.voice_isolation import cuda
 
 BLOCK = 64
@@ -37,6 +43,7 @@ BLOCK = 64
 # gigabytes; blocks shrink to keep each factor under this many bytes.
 BLOCK_BYTES = 1 << 28
 METAL_STATES = 16
+TRITON_STATES = 64
 _KERNEL: dict = {}
 _METAL_SOURCE = """
 #include <metal_stdlib>
@@ -109,6 +116,23 @@ def kernel():
     return _KERNEL["scan"]
 
 
+def triton_kernel():
+    """The Triton scan for NVIDIA GPUs (``cuda.scan_kernel``), or None where
+    Triton is missing or PyTorch is built for ROCm."""
+    module = cuda.kernel("scan_kernel")
+    return None if module is None else module.selective_scan
+
+
+def triton_available(u: torch.Tensor, a: torch.Tensor) -> bool:
+    """Whether ``use_triton`` runs the scan over ``u`` as the Triton kernel.
+
+    It needs a CUDA tensor, at most ``TRITON_STATES`` states in the decay
+    rates ``a``, and Triton.
+    """
+    return (u.is_cuda and a.shape[-1] <= TRITON_STATES and
+            triton_kernel() is not None)
+
+
 def metal_kernel():
     """The scan compiled for Apple's GPU, or None where it cannot be."""
     if "metal" not in _KERNEL:
@@ -165,6 +189,12 @@ def _fused(u, delta, a, b, c, d, z, fused):
     return y.transpose(1, 2), last
 
 
+def _tracked(*tensors: torch.Tensor | None) -> bool:
+    """Whether autograd is recording any of ``tensors``."""
+    return torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in tensors)
+
+
 def selective_scan(
     u: torch.Tensor,
     delta: torch.Tensor,
@@ -174,7 +204,14 @@ def selective_scan(
     d: torch.Tensor,
     z: torch.Tensor | None = None,
     state: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    use_triton: bool = False,
+    autotune: bool = True,
+    use_c: bool = False,
+    backwards: bool = False,
+    keep_last: bool = True,
+    out_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Runs the scan over ``u`` and returns its output and final state.
 
     Args:
@@ -188,19 +225,62 @@ def selective_scan(
             by its SiLU.
         state: The state [batch, channels, state] carried in, zeros when
             None.
+        use_triton: Run a CUDA scan with up to ``TRITON_STATES`` states
+            through the Triton kernel, ahead of ``mamba_ssm``, reading the
+            inputs in place. Its output differs from the default paths' by
+            float32 rounding. Without Triton, or off CUDA, the scan takes
+            the default path.
+        autotune: Whether the Triton kernel may tune itself on a large scan
+            without a carried state. A stream passes False: a live call must
+            not pause to benchmark, and a CUDA graph records one kernel.
+        use_c: Run a CPU scan with up to ``c_scan.STATES`` states as
+            compiled C, where it can be built and nothing here is tracked
+            for a gradient. Its output differs from the plain recurrence's
+            by float32 rounding.
+        backwards: Walk the frames from the last to the first, each output
+            at its own frame: the frames flipped, scanned and flipped back,
+            which the Triton kernel does in place.
+        keep_last: Return the state after the last frame; without it, None,
+            and the Triton kernel does not write it.
+        out_dtype: The output's dtype, float32 or bfloat16.
 
     Returns:
-        The output [batch, frames, channels] in float32 and the state after
-        the last frame.
+        The output [batch, frames, channels] in ``out_dtype`` and the state
+        after the last frame walked.
     """
+    if use_triton and triton_available(u, a):
+        return triton_kernel()(u,
+                               delta,
+                               a,
+                               b,
+                               c,
+                               d,
+                               z,
+                               state,
+                               autotune=autotune,
+                               backwards=backwards,
+                               keep_last=keep_last,
+                               out_dtype=out_dtype)
+    if backwards:
+        u, delta, b, c = (t.flip(1) for t in (u, delta, b, c))
+        z = None if z is None else z.flip(1)
+    y, last = _scanned(u, delta, a, b, c, d, z, state, use_c)
+    if backwards:
+        y = y.flip(1)
+    return y.to(out_dtype), (last if keep_last else None)
+
+
+def _scanned(u, delta, a, b, c, d, z, state, use_c):
+    """The scan forwards on the paths other than Triton's: its output in
+    float32 and its last state."""
+    if use_c and not _tracked(u, delta, a, b, c, d, z,
+                              state) and c_scan.available(u, a):
+        return c_scan.selective_scan(u, delta, a, b, c, d, z, state)
     u, delta, b, c = (t.float() for t in (u, delta, b, c))
     a, d = a.float(), d.float()
     fused = kernel() if state is None and u.is_cuda else None
     if fused is not None:
         return _fused(u, delta, a, b, c, d, z, fused)
-    triton_scan = cuda.kernel("scan_kernel") if u.is_cuda else None
-    if triton_scan is not None and a.shape[-1] <= triton_scan.MAX_STATES:
-        return triton_scan.selective_scan(u, delta, a, b, c, d, z, state)
     if u.device.type == "mps" and a.shape[-1] <= METAL_STATES:
         library = metal_kernel()
         if library is not None:
@@ -209,10 +289,10 @@ def selective_scan(
     h = (u.new_zeros(batch, channels, a.shape[-1])
          if state is None else state.float().clone())
     block = max(1, min(BLOCK, BLOCK_BYTES // max(1, h.numel() * 4)))
-    # Autograd keeps every frame's state, so the state is only updated in
-    # place when no gradient flows through it.
-    in_place = not (torch.is_grad_enabled() and
-                    any(t.requires_grad for t in (u, delta, a, b, h)))
+    # Autograd keeps every frame's state, for the gradient of what drives it
+    # and of the readout it is multiplied by, so the state is only updated in
+    # place when none of them is tracked.
+    in_place = not _tracked(u, delta, a, b, c, h)
     outputs = []
     for start in range(0, frames, block):
         stop = min(start + block, frames)

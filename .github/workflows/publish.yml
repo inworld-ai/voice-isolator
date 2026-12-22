@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -59,7 +59,8 @@ jobs:
           assert os.environ["RELEASE_TAG"] == "v" + version
           registry = runpy.run_path("src/inworld/voice_isolation/registry.py")
           expected = {
-              "MODELS": {"voice-isolator-v1", "voice-isolator-v1-realtime"},
+              "MODELS": {"voice-isolator-v1", "voice-isolator-v1-realtime",
+                         "voice-isolator-v1.5"},
               "PINNED": {"voice-isolator-v0", "voice-isolator-v0-realtime"},
           }
           for group, names in expected.items():
@@ -88,7 +89,7 @@ jobs:
       MKL_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: python-distributions
           path: dist/
@@ -104,7 +105,7 @@ jobs:
           python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           python -m pip install dist/*.whl
           voice-isolate --help
-      - name: Verify anonymous downloads and both inference modes
+      - name: Verify anonymous downloads and every released model
         working-directory: ${{ runner.temp }}
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -131,16 +132,25 @@ jobs:
                   verified[identity] = registry.sha256_file(checkpoint)
               assert verified[identity] == entry["sha256"], name
               print(name, "anonymous pinned model download verified")
-          for mode in registry.MODE_MODELS:
-              isolator = voice_isolation.VoiceIsolator(
-                  "inworld/voice-isolator", mode=mode, device="cpu", lookahead_frames=2 if mode == "streaming" else 0)
-              if mode == "offline":
-                  voice = isolator.isolate(audio, voice_isolation.SR)
-              else:
-                  stream = isolator.stream()
-                  voice = torch.cat([stream.push(piece) for piece in audio.split(960)] + [stream.flush()])
-              assert voice.shape == audio.shape and torch.isfinite(voice).all(), mode
-              print(mode, "anonymous model download and inference passed")
+          for group, modes in registry.GROUPS.items():
+              for mode in modes:
+                  isolator = voice_isolation.VoiceIsolator(
+                      group, mode=mode, device="cpu", lookahead_frames=2 if mode == "streaming" else 0)
+                  if mode == "offline":
+                      voice = isolator.isolate(audio, voice_isolation.SR)
+                  else:
+                      stream = isolator.stream()
+                      voice = torch.cat([stream.push(piece) for piece in audio.split(960)] + [stream.flush()])
+                  assert voice.shape == audio.shape and torch.isfinite(voice).all(), (group, mode)
+                  print(group, mode, "anonymous model download and inference passed")
+                  if "vocals" in isolator.policies:
+                      # the vocals branch: a stereo clip in, two stereo stems out
+                      isolator.policy = "vocals"
+                      stereo = torch.stack((audio, audio.flip(0)))
+                      vocals, accompaniment = isolator.separate(stereo, voice_isolation.SR)
+                      assert vocals.shape == accompaniment.shape == stereo.shape, group
+                      assert torch.isfinite(vocals).all() and torch.isfinite(accompaniment).all(), group
+                      print(group, "vocals policy passed")
           PY
 
   publish:
@@ -157,7 +167,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: python-distributions
           path: dist/

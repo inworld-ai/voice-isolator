@@ -33,6 +33,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from inworld.voice_isolation import cuda
+
 FRAMES_PER_PROGRAM = 16
 KEYS_PER_TILE = 64
 
@@ -53,7 +55,10 @@ def _dot(a, b, ieee: tl.constexpr):
     return tl.dot(a, b)
 
 
-@triton.jit
+# Triton compiles one variant of a kernel per class of an integer argument:
+# 1, a multiple of 16 or any other. A stream's position and block change from
+# push to push, and a new variant would compile in the middle of a live call.
+@triton.jit(do_not_specialize=["first_at", "start", "frames"])
 def _attend_kernel(qkv, keys, values, cos, sin, out, first_at, start, frames,
                    window, scale, qkv_row, qkv_frame, qkv_part, qkv_head,
                    cache_row, cache_head, cache_slot, out_row, out_frame,
@@ -226,4 +231,5 @@ def attend(qkv: torch.Tensor, keys: torch.Tensor, values: torch.Tensor,
                ieee=qkv.dtype == torch.float32,
                head_dim=head_dim,
                block_frames=FRAMES_PER_PROGRAM,
-               block_keys=KEYS_PER_TILE)
+               block_keys=KEYS_PER_TILE,
+               **cuda.fusion(triton))

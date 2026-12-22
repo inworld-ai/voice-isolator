@@ -22,10 +22,14 @@ shown and never ranked. A system missing here is ignored by the board unless
 import json
 
 TIERS = {
-    "voice_isolator_v0": ("full", "Inworld Voice Isolator (64M, offline)"),
+    "voice_isolator_v1_5": (
+        "full",
+        "Inworld Voice Isolator v1.5 (131M, offline, foreground)",
+    ),
+    "voice_isolator_v0": ("full", "Inworld Voice Isolator v1 (64M, offline)"),
     "voice_isolator_v0_realtime": (
         "full",
-        "Inworld Voice Isolator realtime (58M, look-ahead 20 ms)",
+        "Inworld Voice Isolator v1 realtime (58M, look-ahead 20 ms)",
     ),
     "clearvoice_mf2_48k": ("full", "ClearerVoice MossFormer2_SE_48K"),
     "dfn3": ("full", "DeepFilterNet3"),

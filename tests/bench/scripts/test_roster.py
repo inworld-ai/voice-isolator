@@ -38,5 +38,8 @@ def test_a_tiers_file_adds_systems_and_relabels_registered_ones(tmp_path):
 
 
 def test_display_name_drops_the_parenthesised_details():
-    assert roster.display_name("voice_isolator_v0") == "Inworld Voice Isolator"
+    assert roster.display_name(
+        "voice_isolator_v0") == "Inworld Voice Isolator v1"
+    assert roster.display_name(
+        "voice_isolator_v1_5") == "Inworld Voice Isolator v1.5"
     assert roster.display_name("unregistered") == "unregistered"

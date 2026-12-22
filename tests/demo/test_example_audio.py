@@ -13,6 +13,9 @@
 # limitations under the License.
 """Only the decodable audio files of the examples folder are offered."""
 
+import json
+import pathlib
+
 import numpy as np
 import pytest
 import soundfile as sf
@@ -36,6 +39,60 @@ def test_load_lists_audio_files_in_name_order_labelled_by_name(
                              [str(example_directory / "sample_10.flac")],
                              [str(example_directory / "synthetic_silence.wav")]]
     assert examples.labels == ["sample_2", "sample_10", "synthetic_silence"]
+    # no manifest: no sample asks anything of the page
+    assert examples.policies == [None] * 3
+
+
+def test_a_manifest_names_a_sample_and_says_what_picking_it_sets(
+        example_directory):
+    sf.write(example_directory / "song.flac", np.zeros((4800, 2)), 48000)
+    (example_directory / "manifest.json").write_text(json.dumps([
+        {
+            "file": "song.flac",
+            "label": " A song ",
+            "policy": "vocals",
+            "source": "a key the demo does not read"
+        },
+        {
+            "file": "synthetic_silence.wav"
+        },
+    ]),
+                                                     encoding="utf-8")
+
+    examples = example_audio.load_examples(example_directory)
+
+    assert examples.rows == [[str(example_directory / "song.flac")],
+                             [str(example_directory / "synthetic_silence.wav")]]
+    # a label when the manifest gives one, the file's name when it does not
+    assert examples.labels == ["A song", "synthetic_silence"]
+    assert examples.policies == ["vocals", None]
+
+
+@pytest.mark.parametrize("manifest, message", [
+    ("not json", "Cannot read manifest.json"),
+    ('{"file": "synthetic_silence.wav"}', "list of objects"),
+    ('[{"label": "no file"}]', "list of objects"),
+    ('[{"file": "gone.wav"}]', "does not hold: gone.wav"),
+    ('[{"file": "synthetic_silence.wav"}, {"file": "synthetic_silence.wav"}]',
+     "twice"),
+    ('[{"file": "synthetic_silence.wav", "label": " "}]', "label"),
+    ('[{"file": "synthetic_silence.wav", "policy": 3}]', "policy"),
+])
+def test_a_manifest_that_cannot_be_followed_is_refused(example_directory,
+                                                       manifest, message):
+    (example_directory / "manifest.json").write_text(manifest, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        example_audio.load_examples(example_directory)
+
+
+def test_a_linked_manifest_is_refused(example_directory):
+    target = example_directory.parent / "elsewhere.json"
+    target.write_text("[]", encoding="utf-8")
+    (example_directory / "manifest.json").symlink_to(target)
+
+    with pytest.raises(ValueError, match="regular"):
+        example_audio.load_examples(example_directory)
 
 
 @pytest.mark.parametrize("kind", ["missing", "empty"])
@@ -64,9 +121,26 @@ def test_bundled_examples_load_with_distinct_labels():
 
     assert examples.rows and len(examples.rows) == len(examples.labels)
     assert len(set(examples.labels)) == len(examples.labels)
-    for row in examples.rows:
+    for row, policy in zip(examples.rows, examples.policies):
         info = sf.info(row[0])
-        assert (info.samplerate, info.channels) == (48000, 1)
+        assert info.samplerate == 48000, row[0]
+        # a song is stereo and picks the vocals policy; speech is mono
+        assert info.channels == (2 if policy == "vocals" else 1), row[0]
+    # the two the quick start names stay, under their own names
+    assert examples.labels[-2:] == ["sample_14", "sample_15"]
+
+
+def test_the_bundled_manifest_holds_only_what_the_demo_reads():
+    # the folder is published with the repository: the manifest says how a
+    # sample is shown and what it sets, and nothing about where audio is from
+    path = pathlib.Path(example_audio.DEFAULT_DIRECTORY) / "manifest.json"
+
+    entries = json.loads(path.read_text(encoding="utf-8"))
+
+    assert entries
+    for entry in entries:
+        assert set(entry) <= {"file", "label", "policy"}, entry
+        assert entry["policy"] in ("foreground", "both", "vocals"), entry
 
 
 def _replace_audio(directory, name, content):

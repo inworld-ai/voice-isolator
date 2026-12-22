@@ -17,6 +17,7 @@ The tests use no network, only parsing and the local-path shortcut.
 """
 
 import hashlib
+import re
 import sys
 import types
 
@@ -60,13 +61,91 @@ def test_unknown_name_lists_known_models(name):
 
 
 def test_registry_entries_are_consistent():
-    assert set(
-        registry.MODELS) == {"voice-isolator-v1", "voice-isolator-v1-realtime"}
+    assert set(registry.MODELS) == {
+        "voice-isolator-v1", "voice-isolator-v1-realtime", "voice-isolator-v1.5"
+    }
     for name, entry in registry.MODELS.items():
         assert entry["repo_id"].count("/") == 1
         assert entry["filename"].endswith(".safetensors")
         assert entry["stage"] == 1
         assert len(entry["sha256"]) == 64, name
+        # every name downloads one commit of its repository, never a branch
+        assert re.fullmatch(r"[0-9a-f]{40}", entry["revision"]), name
+
+
+def test_every_group_names_registry_models_by_mode():
+    assert registry.MODE_MODELS is registry.GROUPS[registry.REPO_ID]
+    for group, models in registry.GROUPS.items():
+        # the isolator's two modes and nothing else: callers iterate a
+        # group's keys as modes
+        assert set(models) == {"offline", "streaming"}, group
+        assert set(models.values()) <= set(registry.MODELS), group
+        assert registry.MODELS[models["offline"]]["repo_id"] == group
+
+    assert registry.name_of(
+        "inworld/voice-isolator-v1.5") == "voice-isolator-v1.5"
+    assert registry.name_of("inworld/voice-isolator-v1.5",
+                            "streaming") == "voice-isolator-v1-realtime"
+    assert registry.name_of("inworld/voice-isolator") == "voice-isolator-v1"
+    assert registry.name_of("voice-isolator-v1",
+                            "streaming") == "voice-isolator-v1"
+    assert registry.name_of("./weights.safetensors") == "./weights.safetensors"
+    with pytest.raises(ValueError, match="mode must be one of"):
+        registry.name_of("inworld/voice-isolator-v1.5", "live")
+
+
+def test_a_group_resolves_to_its_own_checkpoints(tmp_path, monkeypatch):
+    weights = tmp_path / "w.safetensors"
+    weights.write_bytes(b"released weights")
+    calls = []
+
+    def hf_hub_download(repo_id, filename, revision=None):
+        calls.append((repo_id, filename, revision))
+        return str(weights)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        types.SimpleNamespace(hf_hub_download=hf_hub_download),
+    )
+    digest = hashlib.sha256(b"released weights").hexdigest()
+    for name in registry.GROUPS["inworld/voice-isolator-v1.5"].values():
+        monkeypatch.setitem(registry.MODELS, name,
+                            dict(registry.MODELS[name], sha256=digest))
+
+    registry.resolve("inworld/voice-isolator-v1.5")
+    registry.resolve("inworld/voice-isolator-v1.5", "streaming")
+
+    realtime = registry.MODELS["voice-isolator-v1-realtime"]["revision"]
+    pinned = registry.MODELS["voice-isolator-v1.5"]["revision"]
+    assert pinned and pinned != realtime
+    assert calls == [
+        ("inworld/voice-isolator-v1.5", "denoiser.safetensors", pinned),
+        ("inworld/voice-isolator", "denoiser_realtime.safetensors", realtime),
+    ]
+
+
+def test_a_v1_5_name_downloads_its_pinned_commit_and_is_verified(
+        tmp_path, monkeypatch):
+    weights = tmp_path / "w.safetensors"
+    weights.write_bytes(b"other weights")
+    calls = []
+
+    def hf_hub_download(repo_id, filename, revision=None):
+        calls.append((repo_id, filename, revision))
+        return str(weights)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        types.SimpleNamespace(hf_hub_download=hf_hub_download),
+    )
+
+    with pytest.raises(RuntimeError, match="Checksum mismatch"):
+        registry.resolve("voice-isolator-v1.5")
+
+    assert calls == [("inworld/voice-isolator-v1.5", "denoiser.safetensors",
+                      registry.MODELS["voice-isolator-v1.5"]["revision"])]
 
 
 def test_a_registry_name_is_never_shadowed_and_always_verified(
@@ -118,7 +197,7 @@ def test_the_repository_id_resolves_to_the_checkpoint_of_the_mode(
         types.SimpleNamespace(hf_hub_download=hf_hub_download),
     )
     digest = hashlib.sha256(b"released weights").hexdigest()
-    for name in registry.MODE_MODELS.values():
+    for name in (*registry.MODE_MODELS.values(), "voice-isolator-v1"):
         monkeypatch.setitem(registry.MODELS, name,
                             dict(registry.MODELS[name], sha256=digest))
 
@@ -128,13 +207,13 @@ def test_the_repository_id_resolves_to_the_checkpoint_of_the_mode(
         registry.resolve("voice-isolator-v1", "streaming"),
     ]
 
-    assert registry.REPO_ID == "inworld/voice-isolator"
+    assert registry.REPO_ID == "inworld/voice-isolator-v1.5"
     assert paths == [str(weights)] * 3
-    assert [filename for _, filename, _ in calls] == [
-        "denoiser.safetensors", "denoiser_realtime.safetensors",
-        "denoiser.safetensors"
+    assert [(repo_id, filename) for repo_id, filename, _ in calls] == [
+        ("inworld/voice-isolator-v1.5", "denoiser.safetensors"),
+        ("inworld/voice-isolator", "denoiser_realtime.safetensors"),
+        ("inworld/voice-isolator", "denoiser.safetensors"),
     ]
-    assert {repo_id for repo_id, _, _ in calls} == {registry.REPO_ID}
     with pytest.raises(ValueError, match="mode must be one of"):
         registry.resolve(registry.REPO_ID, "live")
 

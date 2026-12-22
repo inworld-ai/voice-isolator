@@ -23,6 +23,16 @@ only (streaming: attention and the time scan are causal and the decoder's
 output for a frame is read a trained number of frames later, the
 look-ahead). A causal checkpoint may bound its time attention to a window of
 frames (``attention_window_frames``); the stream keeps the same bound.
+
+A two-sided checkpoint may carry a voice-policy knob: one learned row per
+policy, added to every band token, chosen with ``set_policy``. Its speech
+policies, ``foreground`` and ``both``, share every other weight. A vocals
+branch adds a third policy, ``vocals``, for sung voices in music: its own
+row, an adapter after every block, refiner blocks after the last one, its own
+decoder and a decoder for the accompaniment, all skipped at the speech
+policies, whose output they therefore never change. With the stereo exchange
+the vocals policy takes both channels of a stereo recording and lets them
+inform each other after every block.
 """
 
 import dataclasses
@@ -30,11 +40,16 @@ import math
 
 import torch
 
+from inworld.voice_isolation import c_scan
 from inworld.voice_isolation import scan
 
 TRANSFORMER = "transformer"
 MAMBA = "mamba"
 BLOCK_TYPES = (TRANSFORMER, MAMBA)
+FOREGROUND = "foreground"
+BOTH = "both"
+VOCALS = "vocals"
+SPEECH_POLICIES = (FOREGROUND, BOTH)
 EXCLUSIVE_AXES = ("both", "time", "band")
 DEFAULT_BAND_PLAN = ((100, 1000), (250, 4000), (500, 8000), (1000, 16000),
                      (2000, 24000))
@@ -91,6 +106,12 @@ class VoiceIsolatorConfig:
     mode_film: bool = False
     attention_window_frames: int = 0
     offline_passes: int = 1
+    voice_policy_knob: bool = False
+    two_stem_vocals: bool = False
+    vocals_gated_branch: bool = False
+    vocals_refine_blocks: int = 0
+    stereo_cross_channel: bool = False
+    vocals_chunk_seconds: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "block_types", tuple(self.block_types))
@@ -157,6 +178,42 @@ class VoiceIsolatorConfig:
             raise ValueError(
                 "A causal model streams in one pass: offline_passes above 1"
                 " needs a two-sided or dual-mode model.")
+        if self.voice_policy_knob and (self.causal or self.dual_mode or
+                                       choices):
+            raise ValueError(
+                "voice_policy_knob needs a two-sided model without streaming"
+                " positions.")
+        if self.two_stem_vocals != self.vocals_gated_branch:
+            raise ValueError(
+                "This package implements the vocals policy as the gated"
+                " branch: two_stem_vocals and vocals_gated_branch go together.")
+        if self.vocals_gated_branch and not self.voice_policy_knob:
+            raise ValueError("The vocals branch needs voice_policy_knob.")
+        if (isinstance(self.vocals_refine_blocks, bool) or
+                not isinstance(self.vocals_refine_blocks, int) or
+                self.vocals_refine_blocks < 0):
+            raise ValueError(
+                "vocals_refine_blocks must be a whole number, at least 0.")
+        if (self.vocals_refine_blocks or self.stereo_cross_channel or
+                self.vocals_chunk_seconds) and not self.vocals_gated_branch:
+            raise ValueError("vocals_refine_blocks, stereo_cross_channel and"
+                             " vocals_chunk_seconds need the vocals branch.")
+        if self.vocals_chunk_seconds and (
+                self.vocals_chunk_seconds * self.sample_rate < self.n_fft or
+                self.overlap_seconds > self.vocals_chunk_seconds / 2):
+            raise ValueError(
+                "vocals_chunk_seconds must cover one window and twice"
+                " overlap_seconds.")
+
+    @property
+    def voice_policies(self) -> tuple[str, ...]:
+        """The policies the checkpoint switches between, in knob order.
+
+        Empty for a checkpoint whose one policy is fixed in its weights.
+        """
+        if not self.voice_policy_knob:
+            return ()
+        return SPEECH_POLICIES + ((VOCALS,) if self.vocals_gated_branch else ())
 
     @classmethod
     def from_dict(cls, raw: dict) -> "VoiceIsolatorConfig":
@@ -371,10 +428,28 @@ class DualPathAttention(torch.nn.Module):
 
 
 class Mamba(torch.nn.Module):
-    """One selective state-space layer, with a carried state for streams."""
+    """One selective state-space layer, with a carried state for streams.
+
+    ``fast_scan`` and ``c_scan``, False by default, are set by
+    ``VoiceIsolatorNetwork.use_fast_scan``. A call with ``fast`` and without
+    a carried state then runs, with ``fast_scan``, a float32 depthwise
+    convolution and the Triton scan, backwards in place when ``backwards``
+    is asked, and with ``c_scan`` the scan with ``use_c``. Only the network's
+    offline forward passes ``fast``; the streaming engine never does. The
+    Triton scan tunes itself only at the scan lengths in ``tuned_lengths``,
+    none by default: tuning benchmarks the kernel once per length, a pause
+    worth taking for a length that keeps coming back and for no other. A call
+    with ``kernels`` runs its scan with ``use_triton`` as well, carried state
+    or not, and never autotunes: only a stream started with ``cuda_kernels``
+    passes it.
+    """
 
     def __init__(self, width: int, state: int, convolution: int, expand: int):
         super().__init__()
+        self.fast_scan = False
+        self.c_scan = False
+        self.tuned_lengths = frozenset()
+        self._kept_rates = None
         inner = expand * width
         self.d_state = state
         self.dt_rank = math.ceil(width / 16)
@@ -394,11 +469,36 @@ class Mamba(torch.nn.Module):
         self.D = torch.nn.Parameter(torch.ones(inner))
         self.out_proj = torch.nn.Linear(inner, width, bias=False)
 
+    def rates(self) -> torch.Tensor:
+        """The states' decay rates [channels, state], negative, in float32:
+        computed again only after ``A_log`` has changed or moved."""
+        compiling = getattr(torch.compiler, "is_compiling", None)
+        tracked = torch.is_grad_enabled() and self.A_log.requires_grad
+        if tracked or (compiling is not None and compiling()):
+            return -torch.exp(self.A_log.float())
+        try:
+            stamp = (self.A_log.device, self.A_log.data_ptr(),
+                     self.A_log._version)  # pylint: disable=protected-access
+        except RuntimeError:
+            return -torch.exp(self.A_log.float())
+        if self._kept_rates is None or self._kept_rates[0] != stamp:
+            with torch.no_grad():
+                self._kept_rates = (stamp, -torch.exp(self.A_log.float()))
+        return self._kept_rates[1]
+
     def forward(
         self,
         x: torch.Tensor,
         state: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        fast: bool = False,
+        kernels: bool = False,
+        backwards: bool = False,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        if fast and state is None and self.fast_scan:
+            return self._forward_fast(x, backwards), None
+        if backwards:
+            raise ValueError("Only the fast scan walks the frames backwards;"
+                             " flip the frames for the default one.")
         frames = x.shape[1]
         xz = self.in_proj(x)
         u, z = xz.chunk(2, dim=-1)
@@ -422,10 +522,67 @@ class Mamba(torch.nn.Module):
         delta = torch.nn.functional.softplus(
             torch.nn.functional.linear(dt, self.dt_proj.weight).float() +
             self.dt_proj.bias.float())
-        y, ssm = scan.selective_scan(u, delta, -torch.exp(self.A_log.float()),
-                                     b, c, self.D, z,
-                                     None if state is None else state[1])
+        y, ssm = scan.selective_scan(u,
+                                     delta,
+                                     -torch.exp(self.A_log.float()),
+                                     b,
+                                     c,
+                                     self.D,
+                                     z,
+                                     None if state is None else state[1],
+                                     use_triton=kernels,
+                                     autotune=False,
+                                     use_c=fast and state is None and
+                                     self.c_scan)
         return self.out_proj(y.to(xz.dtype)), (tail, ssm)
+
+    def _forward_fast(self, x: torch.Tensor, backwards: bool) -> torch.Tensor:
+        """The forward from a zero state, its convolution and scan in float32.
+
+        The depthwise convolution is a sum of shifted products in float32,
+        the precision of the scan it feeds, and the scan reads its inputs in
+        place, keeps no last state and writes its output in the layer's
+        precision. With ``backwards`` the layer runs from the last frame to
+        the first, each output at its own frame: what flipping the frames,
+        running forwards and flipping back gives, the convolution's products
+        summed in that order.
+        """
+        frames = x.shape[1]
+        xz = self.in_proj(x)
+        u, z = xz.chunk(2, dim=-1)
+        weight = self.conv1d.weight[:, 0].float()
+        needed = weight.shape[1] - 1
+        if backwards:
+            padded = torch.nn.functional.pad(u.float(), (0, 0, 0, needed))
+            starts = range(needed, -1, -1)
+        else:
+            padded = torch.nn.functional.pad(u.float(), (0, 0, needed, 0))
+            starts = range(needed + 1)
+        convolved = self.conv1d.bias.float()
+        for shift, start in enumerate(starts):
+            convolved = convolved + (padded[:, start:start + frames] *
+                                     weight[:, shift])
+        u = torch.nn.functional.silu(convolved).to(xz.dtype)
+        dt, b, c = torch.split(self.x_proj(u),
+                               [self.dt_rank, self.d_state, self.d_state],
+                               dim=-1)
+        delta = torch.nn.functional.softplus(
+            torch.nn.functional.linear(dt, self.dt_proj.weight).float() +
+            self.dt_proj.bias.float())
+        dtype = xz.dtype if xz.dtype == torch.bfloat16 else torch.float32
+        y, _ = scan.selective_scan(u,
+                                   delta,
+                                   self.rates(),
+                                   b,
+                                   c,
+                                   self.D,
+                                   z,
+                                   use_triton=True,
+                                   autotune=frames in self.tuned_lengths,
+                                   backwards=backwards,
+                                   keep_last=False,
+                                   out_dtype=dtype)
+        return self.out_proj(y.to(xz.dtype))
 
 
 class BidirectionalMamba(torch.nn.Module):
@@ -442,18 +599,27 @@ class BidirectionalMamba(torch.nn.Module):
                                            width)
         self.norm = torch.nn.LayerNorm(width)
 
-    def forward(self, x: torch.Tensor, causal: bool = False) -> torch.Tensor:
-        forward, _ = self.forward_blocks(x)
+    def forward(self,
+                x: torch.Tensor,
+                causal: bool = False,
+                fast: bool = False,
+                kernels: bool = False) -> torch.Tensor:
+        forward, _ = self.forward_blocks(x, fast=fast, kernels=kernels)
         if self.causal:
             return self.norm(self.output_proj(forward + x))
         if causal:
             return self.norm(
                 self.output_proj(
                     torch.cat((forward + x, torch.zeros_like(x)), dim=-1)))
-        backward, _ = self.backward_blocks(x.flip(1))
+        if fast and self.backward_blocks.fast_scan:
+            backward, _ = self.backward_blocks(x, fast=True, backwards=True)
+        else:
+            backward, _ = self.backward_blocks(x.flip(1),
+                                               fast=fast,
+                                               kernels=kernels)
+            backward = backward.flip(1)
         return self.norm(
-            self.output_proj(
-                torch.cat((forward + x, backward.flip(1) + x), dim=-1)))
+            self.output_proj(torch.cat((forward + x, backward + x), dim=-1)))
 
 
 class DualPathMamba(torch.nn.Module):
@@ -466,16 +632,61 @@ class DualPathMamba(torch.nn.Module):
         self.time_mamba = BidirectionalMamba(*arguments, causal=config.causal)
         self.freq_mamba = BidirectionalMamba(*arguments, causal=False)
 
-    def forward(self, x: torch.Tensor, causal: bool) -> torch.Tensor:
+    def forward(self,
+                x: torch.Tensor,
+                causal: bool,
+                fast: bool = False) -> torch.Tensor:
         batch, bands, frames, width = x.shape
         time = x.reshape(batch * bands, frames, width)
-        time = time + self.time_mamba(time, causal)
+        time = time + self.time_mamba(time, causal, fast)
         frequency = time.reshape(batch, bands, frames,
                                  width).transpose(1, 2).reshape(
                                      batch * frames, bands, width)
-        frequency = frequency + self.freq_mamba(frequency)
+        frequency = frequency + self.freq_mamba(frequency, fast=fast)
         return frequency.reshape(batch, frames, bands,
                                  width).transpose(1, 2).contiguous()
+
+
+class _VocalsAdapter(torch.nn.Module):
+    """A residual two-layer map of the band tokens, run at the vocals policy."""
+
+    def __init__(self, width: int, expansion: int = 2):
+        super().__init__()
+        self.norm = torch.nn.LayerNorm(width)
+        self.fc1 = torch.nn.Linear(width, width * expansion)
+        self.act = torch.nn.GELU()
+        self.fc2 = torch.nn.Linear(width * expansion, width)
+        torch.nn.init.zeros_(self.fc2.weight)
+        torch.nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return features + self.fc2(self.act(self.fc1(self.norm(features))))
+
+
+class _StereoAdapter(torch.nn.Module):
+    """Lets the two channels of a stereo recording inform each other.
+
+    The rows come in pairs, left then right. Each channel adds one shared map
+    of itself and of the other channel's difference from it, so swapping the
+    channels of the input swaps them in the output.
+    """
+
+    def __init__(self, width: int):
+        super().__init__()
+        self.norm = torch.nn.LayerNorm(2 * width)
+        self.proj = torch.nn.Linear(2 * width, width)
+        torch.nn.init.zeros_(self.proj.weight)
+        torch.nn.init.zeros_(self.proj.bias)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        rows, bands, frames, width = features.shape
+        pairs = features.reshape(rows // 2, 2, bands, frames, width)
+        left, right = pairs[:, 0], pairs[:, 1]
+        to_left = self.proj(self.norm(torch.cat((left, right - left), dim=-1)))
+        to_right = self.proj(self.norm(torch.cat((right, left - right),
+                                                 dim=-1)))
+        return torch.stack((left + to_left, right + to_right),
+                           dim=1).reshape(rows, bands, frames, width)
 
 
 class _Decoder(torch.nn.Module):
@@ -570,12 +781,15 @@ class VoiceIsolatorNetwork(torch.nn.Module):
     and returns the isolated voice; ``enhance`` renders clips of any length
     in overlapping chunks. A dual-mode checkpoint starts offline;
     ``set_lookahead`` moves it to one of its trained streaming positions and
-    ``set_offline`` back.
+    ``set_offline`` back. A checkpoint with a voice-policy knob starts at
+    ``foreground``; ``set_policy`` moves it, and ``stems`` and ``separate``
+    return the rest of the input beside the voice.
     """
 
     def __init__(self, config: VoiceIsolatorConfig) -> None:
         super().__init__()
         self.config = config
+        self._positions = {}
         self.edges = band_edges(config)
         self.encoders = torch.nn.ModuleList([
             torch.nn.Sequential(
@@ -609,20 +823,170 @@ class VoiceIsolatorNetwork(torch.nn.Module):
             for kind in config.block_types
         ])
         self.denoise_decoder = _Decoder(config.width, self.edges)
+        if config.voice_policy_knob:
+            self.policy_embedding = torch.nn.Embedding(len(SPEECH_POLICIES),
+                                                       config.width)
+            torch.nn.init.zeros_(self.policy_embedding.weight)
+            self.register_buffer("policy_index",
+                                 torch.tensor(0),
+                                 persistent=False)
+        if config.vocals_gated_branch:
+            self.vocals_policy_embedding = torch.nn.Parameter(
+                torch.zeros(1, config.width))
+            self.vocals_adapters = torch.nn.ModuleList(
+                _VocalsAdapter(config.width) for _ in self.blocks)
+            self.vocals_refiner = torch.nn.ModuleList(
+                DualPathAttention(config)
+                for _ in range(config.vocals_refine_blocks))
+            if config.vocals_refine_blocks:
+                self.vocals_refiner_gates = torch.nn.Parameter(
+                    torch.zeros(config.vocals_refine_blocks, config.width))
+            self.vocals_decoder = _Decoder(config.width, self.edges)
+            self.accompaniment_decoder = _Decoder(config.width, self.edges)
+        if config.stereo_cross_channel:
+            self.stereo_adapters = torch.nn.ModuleList(
+                _StereoAdapter(config.width) for _ in self.blocks)
+            self.vocals_refiner_stereo = torch.nn.ModuleList(
+                _StereoAdapter(config.width)
+                for _ in range(config.vocals_refine_blocks))
         self.register_buffer("window",
                              torch.hann_window(config.n_fft),
                              persistent=False)
+        self.window_batch = 1
+        self._compiled = None
+
+    def use_fast_scan(self,
+                      enabled: bool = True,
+                      allow_c: bool = True,
+                      autotune: bool = True) -> bool:
+        """Runs the Mamba layers' offline scans through a faster kernel: the
+        Triton kernel on a CUDA device, compiled C on a CPU unless ``allow_c``
+        is False.
+
+        With ``autotune`` the Triton kernel tunes itself at the lengths that
+        keep coming back, the band count and the frames of the checkpoint's
+        own windows, by benchmarking nine configurations once per process and
+        length (about a second each on an A100, for some 8 % on a long
+        render). Every other length, and every length without ``autotune``,
+        runs a fixed configuration, so a clip shorter than a window never
+        waits for a benchmark.
+
+        Only ``forward`` in offline mode uses it: a streaming position of a
+        dual-mode checkpoint keeps the default scan, and a
+        ``streaming.Stream`` has its own ``cuda_kernels``. On CUDA the kernel
+        needs Triton, and its depthwise convolution runs in float32, so under
+        bfloat16 autocast the offline output moves slightly, towards the
+        float32 render (``scan.selective_scan`` with ``use_triton``). On a
+        CPU the scan is compiled with the system's C compiler the first time
+        (``c_scan``), and the output differs from the default scan's by
+        float32 rounding. Without Triton or a compiler, on another device,
+        and for a checkpoint that only streams, nothing changes.
+
+        Returns:
+            Whether offline forwards now use a faster scan.
+        """
+        layers = [m for m in self.modules() if isinstance(m, Mamba)]
+        offline = bool(enabled and layers and not self.config.causal)
+        fast = offline and scan.triton_available(self.window, layers[0].A_log)
+        compiled = (offline and allow_c and not fast and
+                    c_scan.available(self.window, layers[0].A_log))
+        tuned = self.window_lengths() if fast and autotune else frozenset()
+        for layer in layers:
+            layer.fast_scan = fast
+            layer.c_scan = compiled
+            layer.tuned_lengths = tuned
+        return fast or compiled
+
+    def window_lengths(self) -> frozenset[int]:
+        """The scan lengths a long offline render repeats: the band count,
+        and the frames of the checkpoint's own windows, at every policy."""
+        config = self.config
+        seconds = {config.chunk_seconds, config.vocals_chunk_seconds} - {0}
+        return frozenset({len(self.edges)} | {
+            int(chunk * config.sample_rate) // config.hop_length + 1
+            for chunk in seconds
+        })
+
+    @property
+    def fast_scan(self) -> str:
+        """The faster scan ``use_fast_scan`` put in force: ``"triton"``,
+        ``"c"``, or ``""`` for none."""
+        for layer in self.modules():
+            if isinstance(layer, Mamba):
+                return "triton" if layer.fast_scan else "c" * layer.c_scan
+        return ""
+
+    def has_stream_kernels(self) -> bool:
+        """Whether a stream of this network can run its scans as the Triton
+        kernel here: on a CUDA device with Triton, at a state size the kernel
+        takes."""
+        for layer in self.modules():
+            if isinstance(layer, Mamba):
+                return scan.triton_available(self.window, layer.A_log)
+        return False
+
+    def compile_backbone(self,
+                         mode: str = "max-autotune-no-cudagraphs") -> None:
+        """Compiles the blocks and the decoder heads with ``torch.compile``,
+        and with them the modules of the vocals branch, where the checkpoint
+        has one: its adapters, refiner blocks, stereo exchanges and two
+        decoders.
+
+        Only ``forward`` in offline mode runs the compiled modules; a
+        streaming position and every ``streaming.Stream`` stay eager. The
+        STFT, the iSTFT and the complex mask stay eager too, and so does the
+        Triton scan; compile after ``use_fast_scan``, since the default scan's
+        frame loop does not compile well. A module compiles when it first
+        runs, so the vocals branch costs nothing until the vocals policy is
+        used. Each new input shape compiles once more, which can take
+        minutes; ``enhance`` keeps the shape fixed for clips longer than one
+        window.
+        """
+        modules = [*self.blocks, self.denoise_decoder]
+        if self.config.vocals_gated_branch:
+            modules += [
+                *self.vocals_adapters, *self.vocals_refiner,
+                self.vocals_decoder, self.accompaniment_decoder
+            ]
+        if self.config.stereo_cross_channel:
+            modules += [*self.stereo_adapters, *self.vocals_refiner_stereo]
+        self._compiled = {
+            module: torch.compile(module, dynamic=False, mode=mode)
+            for module in modules
+        }
+
+    def _compiled_or(self, module: torch.nn.Module):
+        """``module`` as an offline forward runs it: its compiled copy after
+        ``compile_backbone``, itself before or at a streaming position."""
+        if self._compiled is None or not self.offline:
+            return module
+        return self._compiled.get(module, module)
 
     @property
     def num_params(self) -> int:
         """The number of learned parameters in the network."""
         return sum(p.numel() for p in self.parameters())
 
+    def _position(self, name: str) -> int:
+        """The index buffer ``name`` as an integer, read from its device only
+        after the buffer has changed: reading a CUDA tensor waits for the
+        GPU, and a forward asks several times."""
+        buffer = getattr(self, name)
+        try:
+            version = buffer._version  # pylint: disable=protected-access
+        except RuntimeError:
+            return int(buffer)
+        kept = self._positions.get(name)
+        if kept is None or kept[0] is not buffer or kept[1] != version:
+            kept = (buffer, version, int(buffer))
+            self._positions[name] = kept
+        return kept[2]
+
     @property
     def offline(self) -> bool:
         """Whether every frame sees its whole chunk now."""
         if self.config.dual_mode:
-            return int(self.lookahead_index) == len(
+            return self._position("lookahead_index") == len(
                 self.config.lookahead_frames_choices)
         return not self.config.causal
 
@@ -633,7 +997,8 @@ class VoiceIsolatorNetwork(torch.nn.Module):
             return self.config.lookahead_frames
         if self.offline:
             return 0
-        return self.config.lookahead_frames_choices[int(self.lookahead_index)]
+        return self.config.lookahead_frames_choices[self._position(
+            "lookahead_index")]
 
     def set_lookahead(self, frames: int) -> int:
         """Moves to the trained streaming position with this look-ahead."""
@@ -659,9 +1024,55 @@ class VoiceIsolatorNetwork(torch.nn.Module):
                 " streaming.")
         self.lookahead_index.fill_(len(self.config.lookahead_frames_choices))
 
+    @property
+    def voice_policies(self) -> tuple[str, ...]:
+        """The policies ``set_policy`` takes; empty without the knob."""
+        return self.config.voice_policies
+
+    @property
+    def voice_policy(self) -> str | None:
+        """The policy in force, None for a checkpoint without the knob."""
+        if not self.config.voice_policy_knob:
+            return None
+        return self.voice_policies[self._position("policy_index")]
+
+    def set_policy(self, policy: str) -> str:
+        """Moves the voice-policy knob to one of the checkpoint's policies."""
+        if policy not in self.voice_policies:
+            raise ValueError(
+                f"Voice policy {policy!r} is not among this checkpoint's"
+                f" policies {self.voice_policies}.")
+        self.policy_index.fill_(self.voice_policies.index(policy))
+        return policy
+
+    @property
+    def vocals(self) -> bool:
+        """Whether the vocals policy is in force."""
+        return self.voice_policy == VOCALS
+
+    @property
+    def takes_stereo(self) -> bool:
+        """Whether stereo audio is taken now: the vocals policy of a
+        checkpoint with the stereo exchange."""
+        return self.vocals and self.config.stereo_cross_channel
+
+    def policy_row(self) -> torch.Tensor:
+        """The learned row [width] of the policy in force."""
+        if self.vocals:
+            return self.vocals_policy_embedding[0]
+        return self.policy_embedding(self.policy_index)
+
     def default_window(self) -> tuple[float, float]:
-        """The render window and crossfade in seconds: the checkpoint's own."""
-        return (self.config.chunk_seconds, self.config.overlap_seconds)
+        """The render window and crossfade in seconds: the checkpoint's own.
+
+        A checkpoint may carry a window of its own for the vocals policy
+        (``vocals_chunk_seconds``), which then applies while that policy is
+        in force.
+        """
+        chunk = self.config.chunk_seconds
+        if self.vocals and self.config.vocals_chunk_seconds:
+            chunk = self.config.vocals_chunk_seconds
+        return (chunk, self.config.overlap_seconds)
 
     def stft(self, audio: torch.Tensor) -> torch.Tensor:
         """Complex spectra [batch, bins, frames] of audio [batch, samples]."""
@@ -701,6 +1112,8 @@ class VoiceIsolatorNetwork(torch.nn.Module):
         if self.config.lookahead_frames_choices:
             features = features + self.lookahead_embedding(
                 self.lookahead_index)[None, None, None]
+        if self.config.voice_policy_knob:
+            features = features + self.policy_row()[None, None, None]
         return features
 
     def film(self) -> torch.Tensor | None:
@@ -710,15 +1123,41 @@ class VoiceIsolatorNetwork(torch.nn.Module):
         return self.mode_film(self.lookahead_index).view(
             len(self.blocks), 2, self.config.width)
 
-    def features(self, spectrum: torch.Tensor) -> torch.Tensor:
-        """Backbone features [batch, bands, frames, width] of the spectra."""
+    def features(self,
+                 spectrum: torch.Tensor,
+                 stereo: bool = False) -> torch.Tensor:
+        """Backbone features [batch, bands, frames, width] of the spectra.
+
+        Offline, the blocks and the vocals branch's modules run compiled
+        after ``compile_backbone`` and the Mamba blocks run the fast scan
+        after ``use_fast_scan``. At the vocals policy each block is followed
+        by its adapter and the refiner blocks follow the last one; with
+        ``stereo`` the rows are pairs of channels, left then right, exchanged
+        after every block.
+        """
         causal = not self.offline
+        run = self._compiled_or
+        vocals = self.vocals
         features = self.encode(spectrum)
         film = self.film()
         for index, block in enumerate(self.blocks):
-            features = block(features, causal)
+            if isinstance(block, DualPathMamba):
+                features = run(block)(features, causal, not causal)
+            else:
+                features = run(block)(features, causal)
             if film is not None:
                 features = features * (1 + film[index, 0]) + film[index, 1]
+            if vocals:
+                features = run(self.vocals_adapters[index])(features)
+            if stereo:
+                features = run(self.stereo_adapters[index])(features)
+        if vocals:
+            for index, block in enumerate(self.vocals_refiner):
+                gate = self.vocals_refiner_gates[index].to(features.dtype)
+                features = features + gate * (run(block)
+                                              (features, causal) - features)
+                if stereo:
+                    features = run(self.vocals_refiner_stereo[index])(features)
         return features
 
     def correction(self, raw: torch.Tensor,
@@ -732,17 +1171,79 @@ class VoiceIsolatorNetwork(torch.nn.Module):
             residual.contiguous())
 
     def forward(self, audio: torch.Tensor) -> torch.Tensor:
-        """Isolates floating-point mono audio shaped [batch, samples]."""
-        if (audio.ndim != 2 or not audio.shape[-1] or
-                not audio.is_floating_point()):
+        """Isolates floating-point mono audio shaped [batch, samples].
+
+        Where ``takes_stereo`` holds, stereo audio [batch, 2, samples] is
+        isolated too, in that shape.
+        """
+        return self.stems(audio, rest=False)[0]
+
+    def stems(self,
+              audio: torch.Tensor,
+              rest: bool = True) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The voice in one chunk of audio and, with ``rest``, what is left.
+
+        Both are shaped as ``audio``: mono [batch, samples], or stereo
+        [batch, 2, samples] where ``takes_stereo`` holds. The rest is the
+        input less the voice; at the vocals policy it is the accompaniment,
+        that difference corrected by the accompaniment decoder.
+        """
+        stereo = (audio.ndim == 3 and audio.shape[1] == 2 and self.takes_stereo)
+        shaped = stereo or audio.ndim == 2
+        if not (shaped and audio.shape[-1] and audio.is_floating_point()):
             raise ValueError(
-                "Expected nonempty floating-point mono audio [batch, samples].")
-        spectrum = self.stft(audio)
-        raw = self.denoise_decoder(self.features(spectrum))
+                "Expected nonempty floating-point mono audio [batch, samples]" +
+                (" or stereo audio [batch, 2, samples]." if self.
+                 takes_stereo else "."))
+        mono = audio.reshape(-1, audio.shape[-1]) if stereo else audio
+        spectrum = self.stft(mono)
+        vocals = self.vocals
+        decoder = self.vocals_decoder if vocals else self.denoise_decoder
+        features = self.features(spectrum, stereo)
+        raw = self._compiled_or(decoder)(features)
         if not self.offline and self.lookahead_frames:
             raw = read_ahead(raw, self.lookahead_frames)
-        return audio + self.istft(self.correction(raw, spectrum),
-                                  audio.shape[-1])
+        voice = mono + self.istft(self.correction(raw, spectrum),
+                                  mono.shape[-1])
+        other = None
+        if rest:
+            other = mono - voice
+            if vocals:
+                other = other + self.istft(
+                    self.correction(
+                        self._compiled_or(self.accompaniment_decoder)(features),
+                        spectrum), mono.shape[-1])
+            other = other.reshape(audio.shape)
+        return voice.reshape(audio.shape), other
+
+    def _stacked(self, audio: torch.Tensor, rest: bool) -> torch.Tensor:
+        """The stems of one chunk stacked: [1 or 2, *audio.shape]."""
+        if not rest:
+            return self(audio)[None]
+        return torch.stack(self.stems(audio))
+
+    def _render_windows(self,
+                        audio: torch.Tensor,
+                        starts: list[int],
+                        chunk: int,
+                        rest: bool = False):
+        """Yields each window's stems [stems, batch, ..., chunk], in
+        ``starts`` order."""
+        if self.window_batch < 1:
+            raise ValueError("window_batch must be at least 1.")
+        if self.window_batch == 1:
+            for start in starts:
+                yield self._stacked(audio[..., start:start + chunk], rest)
+            return
+        for first in range(0, len(starts), self.window_batch):
+            group = starts[first:first + self.window_batch]
+            if self._compiled is not None:
+                group = group + group[-1:] * (self.window_batch - len(group))
+            windows = torch.cat([audio[..., s:s + chunk] for s in group])
+            rendered = self._stacked(windows, rest)
+            rendered = rendered.view(rendered.shape[0], len(group),
+                                     *audio.shape[:-1], chunk).transpose(0, 1)
+            yield from rendered[:len(starts) - first]
 
     @torch.inference_mode()
     def enhance(
@@ -758,8 +1259,34 @@ class VoiceIsolatorNetwork(torch.nn.Module):
         Every window of a longer clip is a full one: the last ends at the
         clip's end, reaching back over the window before it, and fades in
         where that window fades out, so the tail keeps a whole window of
-        context.
+        context. The network renders ``window_batch`` windows per forward,
+        one by default, so each window's output matches its own pass up to
+        the rounding of batched kernels; after ``compile_backbone`` the last
+        group repeats its final window to keep the compiled shape. Where
+        ``takes_stereo`` holds, stereo audio [batch, 2, samples] is taken
+        too.
         """
+        return self._render(audio, chunk_seconds, overlap_seconds, False)[0]
+
+    @torch.inference_mode()
+    def separate(
+        self,
+        audio: torch.Tensor,
+        chunk_seconds: float | None = None,
+        overlap_seconds: float | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The voice and the rest of audio of any length, as ``stems``
+        splits one chunk and in the windows of ``enhance``.
+
+        Takes what ``enhance`` takes; the two stems come back in the shape
+        of ``audio``.
+        """
+        voice, rest = self._render(audio, chunk_seconds, overlap_seconds, True)
+        return voice, rest
+
+    def _render(self, audio: torch.Tensor, chunk_seconds: float | None,
+                overlap_seconds: float | None, rest: bool) -> torch.Tensor:
+        """The stems [1 or 2, *audio.shape] of audio of any length."""
         default_chunk, default_overlap = self.default_window()
         chunk, overlap = window_samples(
             default_chunk if chunk_seconds is None else chunk_seconds,
@@ -772,11 +1299,14 @@ class VoiceIsolatorNetwork(torch.nn.Module):
             audio = audio[None]
         n = audio.shape[-1]
         if n <= chunk:
-            out = self(audio)
+            out = self._stacked(audio, rest)
         else:
-            out = audio.new_zeros(audio.shape[0], n, dtype=torch.float32)
+            out = audio.new_zeros(2 if rest else 1,
+                                  *audio.shape,
+                                  dtype=torch.float32)
             weight = audio.new_zeros(n, dtype=torch.float32)
             starts = list(range(0, n - chunk, chunk - overlap)) + [n - chunk]
+            rendered = self._render_windows(audio, starts, chunk, rest)
             for index, start in enumerate(starts):
                 end = start + chunk
                 w = torch.ones(chunk, device=audio.device)
@@ -791,8 +1321,8 @@ class VoiceIsolatorNetwork(torch.nn.Module):
                                                   0.0,
                                                   overlap,
                                                   device=audio.device)
-                out[:, start:end] += self(audio[:, start:end]) * w
+                out[..., start:end] += next(rendered) * w
                 weight[start:end] += w
             out = out / weight.clamp(min=1e-6)
         out = out.float()
-        return out[0] if squeeze else out
+        return out[:, 0] if squeeze else out

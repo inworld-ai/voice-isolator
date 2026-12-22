@@ -29,7 +29,7 @@ To clean a file from your own code:
 ```python
 from inworld import voice_isolation
 
-isolator = voice_isolation.VoiceIsolator("inworld/voice-isolator")  # load once, reuse
+isolator = voice_isolation.VoiceIsolator("inworld/voice-isolator-v1.5")  # load once, reuse
 wav, sample_rate = voice_isolation.load_audio("noisy.wav")
 voice = isolator.isolate(wav, sample_rate)
 voice_isolation.save_audio("clean.wav", voice, sample_rate)
@@ -41,10 +41,10 @@ For live audio, see [Streaming](../README.md#streaming) and the [interactive dem
 
 ## Streaming on an NVIDIA GPU
 
-[stream_on_cuda.py](stream_on_cuda.py) plays a recording into a live session in 20 ms pieces, once as a plain stream and once with `cuda_graphs=True`, and prints how long each push took and how far the two outputs differ (they are equal). `--streams 8` streams eight copies as one batch, as a server with several live calls would:
+[stream_on_cuda.py](stream_on_cuda.py) plays a recording into a live session in 20 ms pieces, three times: as the plain stream (`cuda_kernels=False`), as the default one and with `cuda_graphs=True`. It prints how long each push took, how far the default stream's Triton kernels move the output from the plain stream's, and how far the graphs move it from there (they do not). `--streams 8` streams eight copies as one batch, as a server with several live calls would:
 
 ```bash
 python examples/stream_on_cuda.py demo/examples/sample_14.wav --streams 8
 ```
 
-On CUDA, the scan and a stream's time attention run as Triton kernels (`inworld.voice_isolation.cuda`) whenever Triton is installed, as it is with PyTorch's CUDA builds on Linux; `cuda_graphs=True` also replays each block of the stream as one CUDA graph.
+Where Triton is installed, as it is with PyTorch's CUDA builds on Linux, a stream runs its scans and time attention as Triton kernels (`inworld.voice_isolation.cuda`): the output then equals the plain stream's to float32 rounding, or to a bfloat16 rounding in the default precision. `stream(cuda_kernels=False)`, or `fast_scan=False` for every session of an isolator, keeps the plain code. `cuda_graphs=True` also replays each block of the stream as one CUDA graph.

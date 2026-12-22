@@ -19,12 +19,13 @@ import wave
 
 SAMPLE_RATE = 48000
 DURATIONS = (3, 11)
+STEREO_SECONDS = 3
 SOURCE = (pathlib.Path(__file__).resolve().parents[2] / "demo" / "examples" /
           "sample_14.wav")
 
 
 def main() -> None:
-    """Writes the two input WAVs into the requested output directory."""
+    """Writes the input WAVs into the requested output directory."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=pathlib.Path)
     args = parser.parse_args()
@@ -42,6 +43,21 @@ def main() -> None:
             handle.setsampwidth(2)
             handle.setframerate(SAMPLE_RATE)
             handle.writeframes(frames)
+    # two channels that differ: the recording's first seconds on the left and
+    # the seconds after them on the right, sample for sample
+    size = STEREO_SECONDS * SAMPLE_RATE * 2
+    left, right = source[:size], source[size:2 * size]
+    if len(right) != size:
+        raise ValueError("The source is too short for the stereo input.")
+    frames = bytearray(2 * size)
+    frames[0::4], frames[1::4] = left[0::2], left[1::2]
+    frames[2::4], frames[3::4] = right[0::2], right[1::2]
+    name = f"{STEREO_SECONDS}s-stereo.wav"
+    with wave.open(str(args.output / name), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(SAMPLE_RATE)
+        handle.writeframes(bytes(frames))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@
 """Inworld Voice Isolator: the public API of inworld.voice_isolation.
 
     from inworld import voice_isolation
-    isolator = voice_isolation.VoiceIsolator("inworld/voice-isolator")
+    isolator = voice_isolation.VoiceIsolator("inworld/voice-isolator-v1.5")
     voice = isolator.isolate(wav, sample_rate)
 """
 
@@ -29,7 +29,7 @@ from inworld.voice_isolation.model import VoiceIsolatorNetwork
 from inworld.voice_isolation.registry import MODELS
 from inworld.voice_isolation.streaming import Stream
 
-__version__ = "1.0.0"
+__version__ = "1.5.0"
 
 __all__ = [
     "SR",

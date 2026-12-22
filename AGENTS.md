@@ -52,8 +52,9 @@ This file serves two tasks:
 - Do not commit machine-specific paths, credentials, private audio, training
   records or experimental checkpoint identifiers. Release names are public, not
   experimental: Voice Isolator v1 (`voice-isolator-v1`,
-  `voice-isolator-v1-realtime`) and the v2 the Plans announce. Pass local paths through flags
-  or environment variables. Keep scratch work in the gitignored directories.
+  `voice-isolator-v1-realtime`), Voice Isolator v1.5 (`voice-isolator-v1.5`)
+  and the v2 the Plans announce. Pass local paths through flags or environment
+  variables. Keep scratch work in the gitignored directories.
 - Every redistributed recording needs source and license attribution. A
   recording's presence in a working directory does not establish permission to
   publish it.
@@ -164,9 +165,10 @@ settings and ask me again."
 
 ### 2. Weights
 
-Nothing to do. The two models download from Hugging Face
-(`inworld/voice-isolator`, about 490 MB together) the first time they are used,
-with no account or sign-in, and their checksums are verified.
+Nothing to do. The two models download from Hugging Face the first time they
+are used, with no account or sign-in, and their checksums are verified: the
+offline model from `inworld/voice-isolator-v1.5` (about 520 MB) and the realtime
+model from `inworld/voice-isolator` (about 230 MB).
 
 ### 3. Verify
 
@@ -177,7 +179,9 @@ voice-isolate-doctor --full
 It prints one line per check, each starting with `OK`, `INFO`, `WARN` or
 `FAIL`, and ends with one summary line. The first run downloads the weights.
 
-- **`All set: …`** means it worked. Go to step 4.
+- **`All set: …`** means it worked. Go to step 4, unless it ends `on cpu` and the
+  machine has an NVIDIA GPU: then fix that first, with
+  [If something goes wrong](#if-something-goes-wrong).
 - **Anything else:** each `FAIL` line names one next step. Do the steps you
   can, give the person the rest, and run the check again.
 
@@ -228,10 +232,11 @@ Name the device the doctor reported. To open the demo, follow the
 | What you see | What to do |
 |---|---|
 | Every install route in step 1 fails | Check the network or proxy, then try again. Give the person the message in step 1. |
-| `FAIL … inworld/voice-isolator is not reachable` | Hugging Face refused the download. Check that `huggingface.co` opens from this machine, or pass local model files with `--offline-model` and `--online-model`. |
+| `FAIL … inworld/voice-isolator-v1.5 is not reachable` (or `inworld/voice-isolator`) | Hugging Face refused the download. Check that `huggingface.co` opens from this machine, or pass local model files with `--offline-model` and `--online-model`. |
 | `FAIL … cannot reach huggingface.co` | No network, a proxy, or `HF_HUB_OFFLINE` is set. Fix the connection, or pass local model files. |
 | `FAIL … checksum mismatch` | Delete the file the line names and run `voice-isolate-doctor --full` again. |
 | `WARN device: cpu: upgrade torch to 2.6 or later` | On an Apple-silicon Mac, `pip install --upgrade torch torchaudio` to use the Metal GPU. |
+| `INFO device: inference runs on cpu` on a machine with an NVIDIA GPU | The installed PyTorch is a CPU-only build, which a plain `pip install` can bring (on Windows, for example). Reinstall it with CUDA in the same environment, with the command from [PyTorch's install page](https://pytorch.org/get-started/locally/), for example `pip install --force-reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu128`, then run `voice-isolate-doctor --full` again. |
 | `[fast]` fails to build | Skip it: it is optional and only speeds up NVIDIA GPUs. |
 | `FAIL … failed on mps` or `on cuda` | Run with `--device cpu`. Report the error line to the person. |
 | The demo cannot use the microphone | Open it at `http://127.0.0.1:7860` (or over HTTPS); browsers allow the microphone only there. |

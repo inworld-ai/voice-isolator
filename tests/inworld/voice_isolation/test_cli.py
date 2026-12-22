@@ -29,6 +29,7 @@ import soundfile as sf
 import torch
 
 from inworld.voice_isolation import audio as audio_lib
+from inworld.voice_isolation import c_scan
 from inworld.voice_isolation import cli
 
 SR = 48000
@@ -72,7 +73,7 @@ def _files(folder):
 def test_parse_defaults():
     a = cli.parse_args(["in.wav", "out.wav"])
     assert (a.model, a.output_sr) == (
-        "inworld/voice-isolator",
+        "inworld/voice-isolator-v1.5",
         48000,
     )
     assert (a.mode, a.lookahead, a.block_frames) == ("offline", 0, 4)
@@ -612,8 +613,14 @@ def test_shard_arguments_outside_their_range_are_refused(
         }, 12, None),
         ("darwin", "mps", {}, 12, None),
         ("linux", "cpu", {}, 12, None),
+        ("linux", "cpu", {}, 256, 32),
+        ("linux", "cpu", {
+            "OMP_NUM_THREADS": "128"
+        }, 256, None),
+        ("linux", "cuda", {}, 256, None),
+        ("win32", "cpu", {}, 64, 32),
     ])
-def test_cpu_threads_are_capped_on_macos_only(monkeypatch, platform, device,
+def test_cpu_threads_are_capped_unless_chosen(monkeypatch, platform, device,
                                               env, cores, expected):
     calls = []
     monkeypatch.setattr(sys, "platform", platform)
@@ -622,7 +629,7 @@ def test_cpu_threads_are_capped_on_macos_only(monkeypatch, platform, device,
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(torch, "get_num_threads", lambda: cores)
     monkeypatch.setattr(torch, "set_num_threads", calls.append)
-    cli._limit_macos_cpu_threads(torch.device(device))
+    cli._limit_cpu_threads(torch.device(device))
     assert calls == ([] if expected is None else [expected])
 
 
@@ -697,3 +704,235 @@ def test_a_hard_link_in_another_case_is_not_taken_for_ignored_case(
     os.link(folder / "readme", folder / "README")
 
     assert not cli._ignores_case(str(folder))
+
+
+def test_parse_policy():
+    assert cli.parse_args(["in.wav", "out.wav"]).policy is None
+    assert cli.parse_args(["in.wav", "out.wav", "--policy",
+                           "vocals"]).policy == "vocals"
+    with pytest.raises(SystemExit):
+        cli.parse_args(["in.wav", "out.wav", "--policy", "music"])
+
+
+def test_the_vocals_policy_writes_stereo_vocals_and_accompaniment(
+        tmp_path, vocals_ckpt):
+    song = torch.stack([_sine(0.1), _sine(0.1, amp=0.2, hz=660.0)])
+    inp, out = tmp_path / "song.wav", tmp_path / "vocals.wav"
+    sf.write(inp, song.T.numpy(), SR, subtype="FLOAT")
+
+    result = _run(str(inp), str(out), "--model", vocals_ckpt, "--policy",
+                  "vocals")
+
+    assert result == 0
+    background = tmp_path / "vocals_background.wav"
+    assert sf.info(out).channels == sf.info(background).channels == 2
+    vocals, _ = audio_lib.load_audio(str(out), mono=False)
+    accompaniment, _ = audio_lib.load_audio(str(background), mono=False)
+    reference = cli.isolator.VoiceIsolator.load(vocals_ckpt,
+                                                device="cpu",
+                                                policy="vocals")
+    want_vocals, want_accompaniment = reference.separate(song, SR)
+    assert torch.allclose(vocals, want_vocals, atol=1e-6)
+    assert torch.allclose(accompaniment, want_accompaniment, atol=1e-6)
+    assert not torch.allclose(vocals + accompaniment, song, atol=1e-4)
+
+
+def test_the_vocals_policy_alone_writes_the_stereo_voice(tmp_path, vocals_ckpt):
+    song = torch.stack([_sine(0.1), _sine(0.1, amp=0.2, hz=660.0)])
+    inp, out = tmp_path / "song.wav", tmp_path / "vocals.wav"
+    sf.write(inp, song.T.numpy(), SR, subtype="FLOAT")
+
+    result = _run(str(inp), str(out), "--model", vocals_ckpt, "--policy",
+                  "vocals", "--no-background", "--float32")
+
+    assert result == 0
+    assert _files(tmp_path) == ["song.wav", "vocals.wav"]
+    assert sf.info(out).channels == 2
+
+
+def test_a_speech_policy_keeps_the_mono_pair(tmp_path, vocals_ckpt):
+    song = torch.stack([_sine(0.1), _sine(0.1, amp=0.2, hz=660.0)])
+    inp, out = tmp_path / "talk.wav", tmp_path / "voice.wav"
+    sf.write(inp, song.T.numpy(), SR, subtype="FLOAT")
+
+    result = _run(str(inp), str(out), "--model", vocals_ckpt, "--policy",
+                  "both")
+
+    assert result == 0
+    background = tmp_path / "voice_background.wav"
+    assert sf.info(out).channels == sf.info(background).channels == 1
+    voice, _ = audio_lib.load_audio(str(out))
+    noise, _ = audio_lib.load_audio(str(background))
+    reference = cli.isolator.VoiceIsolator.load(vocals_ckpt,
+                                                device="cpu",
+                                                policy="both")
+    assert torch.allclose(voice, reference.isolate(song, SR), atol=1e-6)
+    assert torch.allclose(voice + noise, song.mean(0), atol=2e-7)
+
+
+def test_a_policy_the_checkpoint_lacks_is_one_line_of_error(
+        tmp_path, tiny_ckpt):
+    inp, out = tmp_path / "input.wav", tmp_path / "voice.wav"
+    audio_lib.save_audio(str(inp), _sine(0.1), SR)
+
+    with pytest.raises(SystemExit,
+                       match="--policy both: .*fixed in its weights"):
+        _run(str(inp), str(out), "--model", tiny_ckpt, "--policy", "both")
+
+    assert not out.exists()
+
+
+def test_the_policy_is_an_offline_option(tmp_path):
+    inp, out = tmp_path / "input.wav", tmp_path / "voice.wav"
+    audio_lib.save_audio(str(inp), _sine(0.1), SR)
+
+    with pytest.raises(SystemExit, match="only in offline mode"):
+        _run(str(inp), str(out), "--mode", "streaming", "--policy", "both")
+
+
+def test_the_model_option_names_the_default_release(capsys):
+    with pytest.raises(SystemExit):
+        cli.parse_args(["--help"])
+
+    described = " ".join(capsys.readouterr().out.split())
+    assert "the default, inworld/voice-isolator-v1.5" in described
+
+
+def test_parse_speed_options():
+    plain = cli.parse_args(["in.wav", "out.wav"])
+    assert not plain.optimize and plain.compile is None
+    assert plain.window_batch is None
+    assert cli.parse_args(["in.wav", "out.wav", "--optimize"]).optimize
+    assert cli.parse_args(["in.wav", "out.wav",
+                           "--compile"]).compile == "default"
+    assert cli.parse_args(["in.wav", "out.wav", "--compile",
+                           "max-autotune"]).compile == "max-autotune"
+    assert cli.parse_args(["in.wav", "out.wav", "--window-batch",
+                           "4"]).window_batch == 4
+
+
+@pytest.mark.parametrize("extra, message", [
+    (["--mode", "streaming", "--compile"], "only in offline mode"),
+    (["--mode", "streaming", "--window-batch", "2"], "only in offline mode"),
+    (["--window-batch", "0"], "at least 1"),
+    (["--no-fast-scan", "--optimize"], "keeps the default scan"),
+    (["--no-fast-scan", "--compile"], "keeps the default scan"),
+])
+def test_speed_options_are_checked_before_any_model_loads(
+        tmp_path, extra, message):
+    inp = tmp_path / "in.wav"
+    sf.write(inp, _sine(0.1).numpy(), SR)
+
+    with mock.patch.object(cli.isolator.VoiceIsolator, "load",
+                           autospec=True) as load:
+        with pytest.raises(SystemExit) as error:
+            _run(str(inp), str(tmp_path / "out.wav"), *extra)
+
+    assert message in str(error.value.code)
+    load.assert_not_called()
+
+
+@pytest.mark.parametrize("extra, optimized, batch", [
+    ([], None, 1),
+    (["--window-batch", "3"], None, 3),
+    (["--optimize"], (1, None), 1),
+    (["--optimize", "--window-batch", "4"], (4, None), 4),
+    (["--compile"], (1, "default"), 1),
+    (["--compile", "reduce-overhead", "--window-batch", "8"],
+     (8, "reduce-overhead"), 8),
+])
+def test_speed_options_reach_the_isolator(tmp_path, tiny_ckpt, monkeypatch,
+                                          capsys, extra, optimized, batch):
+    inp = tmp_path / "in.wav"
+    sf.write(inp, _sine(0.1).numpy(), SR)
+    # as on a CPU with no C compiler: no faster scan to be had
+    monkeypatch.setattr(c_scan, "library", lambda: None)
+    seen = {"offline": [], "batch": []}
+    optimize_offline = cli.isolator.VoiceIsolator.optimize_offline
+    isolate = cli.isolator.VoiceIsolator.isolate
+
+    def offline(self, window_batch=8, compile_mode=None):
+        seen["offline"].append((window_batch, compile_mode))
+        return optimize_offline(self, window_batch=window_batch)
+
+    def isolated(self, *args, **kwargs):
+        seen["batch"].append(self.model.window_batch)
+        return isolate(self, *args, **kwargs)
+
+    monkeypatch.setattr(cli.isolator.VoiceIsolator, "optimize_offline", offline)
+    monkeypatch.setattr(cli.isolator.VoiceIsolator, "isolate", isolated)
+
+    status = _run(str(inp), str(tmp_path / "out.wav"), "--model", tiny_ckpt,
+                  *extra)
+
+    assert status == 0
+    assert seen["offline"] == ([] if optimized is None else [optimized])
+    assert seen["batch"] == [batch]
+    # the faster scan is not there, and the command says so
+    said = "No faster scan here" in capsys.readouterr().out
+    assert said == (optimized is not None)
+
+
+@pytest.mark.parametrize("extra, scan", [([], "triton"),
+                                         (["--no-fast-scan"], "")])
+def test_the_offline_scan_is_the_kernel_unless_it_is_turned_off(
+        tmp_path, tiny_ckpt, monkeypatch, triton_here, extra, scan):  # pylint: disable=unused-argument
+    inp = tmp_path / "in.wav"
+    sf.write(inp, _sine(0.1).numpy(), SR)
+    monkeypatch.delenv(cli.isolator.FAST_SCAN_ENV, raising=False)
+    seen = []
+    isolate = cli.isolator.VoiceIsolator.isolate
+
+    def isolated(self, *args, **kwargs):
+        seen.append(self.model.fast_scan)
+        return isolate(self, *args, **kwargs)
+
+    monkeypatch.setattr(cli.isolator.VoiceIsolator, "isolate", isolated)
+
+    status = _run(str(inp), str(tmp_path / "out.wav"), "--model", tiny_ckpt,
+                  "--no-background", *extra)
+
+    assert status == 0 and seen == [scan]
+
+
+@pytest.mark.parametrize("extra, kernels", [([], True),
+                                            (["--no-fast-scan"], False)])
+def test_a_stream_runs_the_kernels_unless_they_are_turned_off(
+        tmp_path, tiny_ckpt, monkeypatch, extra, kernels):
+    inp = tmp_path / "in.wav"
+    sf.write(inp, _sine(0.1).numpy(), SR)
+    monkeypatch.delenv(cli.isolator.FAST_SCAN_ENV, raising=False)
+    scan = cli.isolator.modeling.scan
+    monkeypatch.setattr(scan, "triton_available", lambda u, a: True)
+    monkeypatch.setattr(scan, "triton_kernel",
+                        lambda: lambda *args, **_: scan.selective_scan(*args))
+    seen = []
+    stream = cli.isolator.VoiceIsolator.stream
+
+    def started(self, *args, **options):
+        session = stream(self, *args, **options)
+        seen.append(session.cuda_kernels)
+        return session
+
+    monkeypatch.setattr(cli.isolator.VoiceIsolator, "stream", started)
+
+    status = _run(str(inp), str(tmp_path / "out.wav"), "--model", tiny_ckpt,
+                  "--mode", "streaming", *extra)
+
+    assert status == 0 and seen and seen[-1] == kernels
+
+
+def test_optimize_in_streaming_mode_speeds_up_the_stream(
+        tmp_path, tiny_ckpt, monkeypatch):
+    inp = tmp_path / "in.wav"
+    sf.write(inp, _sine(0.1).numpy(), SR)
+    calls = []
+    monkeypatch.setattr(cli.isolator.VoiceIsolator, "optimize_streaming",
+                        lambda self: calls.append("streaming"))
+    monkeypatch.setattr(cli.isolator.VoiceIsolator, "optimize_offline",
+                        lambda self, **_: calls.append("offline"))
+
+    status = _run(str(inp), str(tmp_path / "out.wav"), "--model", tiny_ckpt,
+                  "--mode", "streaming", "--optimize")
+
+    assert status == 0 and calls == ["streaming"]

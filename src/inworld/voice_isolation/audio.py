@@ -46,15 +46,16 @@ def fit_length(wav: torch.Tensor, n: int) -> torch.Tensor:
     return torch.nn.functional.pad(wav, (0, n - wav.shape[-1]))
 
 
-def to_mono(audio) -> torch.Tensor:
-    """Converts [T], [C, T] or [T, C] audio to a float32 tensor [T] in [-1, 1].
+def _to_float(audio) -> torch.Tensor:
+    """Converts [T], [C, T] or [T, C] audio to float32 in [-1, 1].
 
     Integer PCM (int16/int32/uint8) is scaled by its dtype range; floats pass
-    through. Up to eight channels are averaged.
+    through.
 
     Raises:
-        ValueError: The dtype has no PCM scale (int64), or both dimensions
-            exceed eight, so the channel axis cannot be told from the time axis.
+        ValueError: The dtype has no PCM scale (int64), the audio is not 1-D
+            or 2-D, or both dimensions exceed eight, so the channel axis
+            cannot be told from the time axis.
     """
     x = torch.as_tensor(
         np.asarray(audio) if not isinstance(audio, torch.Tensor) else audio)
@@ -74,18 +75,65 @@ def to_mono(audio) -> torch.Tensor:
         if min(x.shape) > 8:
             raise ValueError(
                 f"Expected at most eight channels, got shape {tuple(x.shape)}.")
-        x = (x.mean(0)
-             if x.shape[0] <= 8 and x.shape[0] < x.shape[1] else x.mean(1))
     elif x.ndim != 1:
         raise ValueError(
             f"Expected 1-D or 2-D audio, got shape {tuple(x.shape)}.")
     return x
 
 
-def load_audio(path: str) -> tuple[torch.Tensor, int]:
-    """Reads a soundfile-readable file as (mono float32 tensor [T], rate)."""
+def _channels_first(x: torch.Tensor) -> bool:
+    """Whether 2-D audio is [C, T]: the shorter axis, of at most eight.
+
+    The shape is all there is to go by, so audio with no more samples than
+    channels reads as [T, C]: [2, 2] is two samples of two channels, time
+    first, and [2, 1] two samples of one channel.
+    """
+    return x.shape[0] <= 8 and x.shape[0] < x.shape[1]
+
+
+def to_mono(audio) -> torch.Tensor:
+    """Converts [T], [C, T] or [T, C] audio to a float32 tensor [T] in [-1, 1].
+
+    Integer PCM (int16/int32/uint8) is scaled by its dtype range; floats pass
+    through. Up to eight channels are averaged. The channel axis is the
+    shorter one; audio with no more samples than channels reads as [T, C].
+
+    Raises:
+        ValueError: The dtype has no PCM scale (int64), or both dimensions
+            exceed eight, so the channel axis cannot be told from the time axis.
+    """
+    x = _to_float(audio)
+    if x.ndim == 2:
+        x = x.mean(0) if _channels_first(x) else x.mean(1)
+    return x
+
+
+def to_stereo(audio) -> tuple[torch.Tensor, bool]:
+    """Converts two-channel audio to float32 [2, T], keeping both channels.
+
+    Returns the audio and whether its channels came last ([T, 2]). Any other
+    layout becomes mono [T], as ``to_mono`` makes it, with False. A clip of
+    one or two samples reads as [T, C], as there.
+    """
+    x = _to_float(audio)
+    if x.ndim == 2:
+        first = _channels_first(x)
+        if x.shape[0 if first else 1] == 2:
+            return (x if first else x.T.contiguous()), not first
+        x = x.mean(0) if first else x.mean(1)
+    return x, False
+
+
+def load_audio(path: str, mono: bool = True) -> tuple[torch.Tensor, int]:
+    """Reads a soundfile-readable file as (float32 tensor, rate).
+
+    The tensor is mono [T]: the mean of the file's channels. With
+    ``mono=False`` a file of several channels keeps them, as [C, T].
+    """
     x, sr = sf.read(path, dtype="float32", always_2d=True)
-    return torch.from_numpy(x.mean(1)), int(sr)
+    if mono or x.shape[1] == 1:
+        return torch.from_numpy(x.mean(1)), int(sr)
+    return torch.from_numpy(np.ascontiguousarray(x.T)), int(sr)
 
 
 def create_staging_file(destination: str, prefix: str = ".partial-") -> str:
@@ -115,7 +163,7 @@ def save_audio(path: str,
                wav: np.ndarray | torch.Tensor,
                sample_rate: int,
                subtype: str = "PCM_16") -> None:
-    """Writes a mono waveform.
+    """Writes a waveform: mono [T], or several channels as [C, T] or [T, C].
 
     Integer subtypes cannot hold samples beyond full scale, so a waveform
     peaking above 1.0 is scaled down to peak at 1.0 instead of being clipped
@@ -126,6 +174,8 @@ def save_audio(path: str,
     permissions of any new file.
     """
     y = torch.as_tensor(wav).detach().float().cpu()
+    if y.ndim == 2 and _channels_first(y):
+        y = y.T
     if subtype.startswith("PCM") and y.numel():
         peak = float(y.abs().max())
         if peak > 1.0:

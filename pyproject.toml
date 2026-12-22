@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "inworld-voice-isolation"
-version = "1.0.0"
+version = "1.5.0"
 description = "Inworld Voice Isolator: 48 kHz full-band voice isolation, offline or streaming, that preserves speaker timbre."
 dynamic = ["readme"]
 license = "Apache-2.0"
@@ -44,6 +44,7 @@ voice-isolate-doctor = "inworld.voice_isolation.doctor:main"
 
 [project.urls]
 Homepage = "https://github.com/inworld-ai/voice-isolator"
+Model = "https://huggingface.co/inworld/voice-isolator-v1.5"
 Benchmark = "https://github.com/inworld-ai/voice-isolator/blob/main/bench/README.md"
 
 # Keep image paths local on GitHub; only the package description uses public URLs.

@@ -17,12 +17,19 @@ On CUDA, a stream's block of a few frames is several hundred small GPU
 operations, and launching them takes longer than running them. This package
 cuts the launches:
 
-- ``scan_kernel``: the selective scan as one Triton kernel. ``scan`` runs
-  every CUDA scan through it, a stream's carried one included.
+- ``scan_kernel``: the selective scan as one Triton kernel. ``scan`` runs a
+  CUDA scan through it when its caller passes ``use_triton``, a stream's
+  carried one included.
 - ``attention_kernel``: a stream's time attention block as one Triton kernel
-  (Triton 3). ``streaming`` attends through it on CUDA.
+  (Triton 3). ``streaming`` attends through it in a CUDA stream started with
+  ``cuda_kernels``.
 - ``graphs``: ``GraphedStream``, a windowed stream whose blocks replay as
   CUDA graphs: ``VoiceIsolator.stream(cuda_graphs=True)``.
+
+On a CUDA device that has the kernels, ``VoiceIsolator`` renders offline
+through the scan kernel and streams through both by default;
+``fast_scan=False`` keeps the default code. A stream's graphs are opt-in:
+``VoiceIsolator.stream(cuda_graphs=True)``.
 
 Triton comes with PyTorch's CUDA builds on Linux. Where it is missing, or
 too old for a kernel, or PyTorch is built for ROCm, ``kernel`` returns None
@@ -36,6 +43,22 @@ import types
 import torch
 
 _KERNELS: dict[str, types.ModuleType | None] = {}
+
+
+def fusion(triton: types.ModuleType) -> dict:
+    """The launch option that keeps a kernel's multiply-adds fused, where
+    ``triton`` asks for it.
+
+    Triton 3.9 warns once per process when a kernel leaves floating-point
+    fusion to a default that its next version turns off. The kernels were
+    written and checked with fusion on, so every launch says so there, which
+    also keeps their rounding where it is. A Triton that does not ask is told
+    nothing.
+    """
+    language = getattr(getattr(triton, "knobs", None), "language", None)
+    if hasattr(language, "fp_fusion_enabled"):
+        return {"enable_fp_fusion": True}
+    return {}
 
 
 def kernel(name: str) -> types.ModuleType | None:

@@ -1,6 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="551" viewBox="0 0 1040 551" role="img" aria-label="Inworld Voice Isolator architecture">
-<desc>Input x(t), 48 kHz mono. STFT with N = 2048 and hop H = 480 (10 ms) gives X in C^(F x T), F = 1025 bins. Band split into B = 46 bands, 100 Hz to 2 kHz wide, each projected to D = 512, gives Z in R^(B x T x D). Seven dual-path blocks, alternating A, M, A, M, A, M, A: block A is time attention (rotary positions, exclusive self-attention, 8 heads) then band attention; block M is time Mamba (state 16, expand 2, conv 4) then band Mamba; the time path runs along time within each band, the band path across bands within each frame; every sub-layer has a residual connection. Per-band linear heads produce a bounded complex mask M and a bounded residual R, both in C^(F x T). Output spectrum X_hat = X + M (.) X + R, from the input spectrum X through a skip connection; iSTFT gives the isolated voice s_hat(t). The realtime checkpoint runs the same blocks causally with a look-ahead of 0, 2 or 4 frames as a learned embedding; the offline checkpoint is two-sided and renders 8 s chunks.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="697" viewBox="0 0 1040 697" role="img" aria-label="Inworld Voice Isolator architecture">
+<desc>Input x(t), 48 kHz mono. STFT with N = 2048 and hop H = 480 (10 ms) gives X in C^(F x T), F = 1025 bins. Band split into B = 46 bands, 100 Hz to 2 kHz wide, each projected to D = 512, gives Z in R^(B x T x D). Seven dual-path blocks, alternating A, M, A, M, A, M, A: block A is time attention (rotary positions, exclusive self-attention, 8 heads) then band attention; block M is time Mamba (state 16, expand 2, conv 4) then band Mamba; the time path runs along time within each band, the band path across bands within each frame; every sub-layer has a residual connection. Per-band linear heads produce a bounded complex mask M and a bounded residual R, both in C^(F x T). Output spectrum X_hat = X + M (.) X + R, from the input spectrum X through a skip connection; iSTFT gives the isolated voice s_hat(t). The realtime checkpoint runs the same blocks causally with a look-ahead of 0, 2 or 4 frames as a learned embedding; the offline checkpoint is two-sided, renders 8 s windows and adds a learned row per voice policy to every band token, which picks foreground or both. At the vocals policy a gated branch joins in, which the speech policies skip: a residual vocals adapter after each block, a stereo exchange between the two channels of a stereo recording, four more blocks A each entering through a learned gate, and two heads, one for the vocals and one for the accompaniment, over 12 s windows.</desc>
 <rect width="100%" height="100%" fill="#0D1117"/>
+<text x="24.0" y="22.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" fill="#F0F6FC" font-weight="600" text-anchor="start">Voice Isolator</text>
+<text x="135.3" y="22.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" fill="#A6AFBA" text-anchor="start">· the speech network of both isolators</text>
 <path d="M24.0,124.0 L72.7,124.0" fill="none" stroke="#A6AFBA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M78.0,124.0 L69.5,127.2 L71.9,124.0 L69.5,120.8 Z" fill="#A6AFBA"/>
 <text x="47.0" y="114.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="19" fill="#F0F6FC" text-anchor="middle"><tspan font-style="italic">x</tspan>(<tspan font-style="italic">t</tspan>)</text>
@@ -110,6 +112,31 @@
 <path d="M589.6,432.0 L614.3,432.0" fill="none" stroke="#A6AFBA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M619.6,432.0 L611.1,435.2 L613.5,432.0 L611.1,428.8 Z" fill="#A6AFBA"/>
 <text x="631.6" y="437.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14.5" fill="#D1D7E0" text-anchor="start">selective scan · state 16 · expand 2 · conv 4</text>
-<text x="24.0" y="506.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14.5" fill="#D1D7E0" text-anchor="start"><tspan font-weight="600">Realtime checkpoint:</tspan> the same blocks run causally, with a look-ahead <tspan font-style="italic">ℓ</tspan> ∈ {0, 2, 4} frames as a learned embedding.</text>
-<text x="24.0" y="529.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14.5" fill="#D1D7E0" text-anchor="start"><tspan font-weight="600">Offline checkpoint:</tspan> two-sided, 8 s chunks.</text>
+<rect x="24" y="484" width="992" height="132" rx="12" fill="#161B22"/>
+<text x="46.0" y="516.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" fill="#F0F6FC" font-weight="600" text-anchor="start">What the vocals policy adds to the offline checkpoint</text>
+<text x="451.8" y="516.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" fill="#A6AFBA" text-anchor="start">· the speech policies skip it · 12 s windows</text>
+<text x="64.0" y="570.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="21" fill="#F0F6FC" font-weight="600" text-anchor="middle">V</text>
+<text x="64.0" y="588.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" fill="#A6AFBA" text-anchor="middle">vocals</text>
+<path d="M94.0,568.0 L124.7,568.0" fill="none" stroke="#A6AFBA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M130.0,568.0 L121.5,571.2 L123.9,568.0 L121.5,564.8 Z" fill="#A6AFBA"/>
+<rect x="130.0" y="542.0" width="183.3" height="52" rx="7" fill="#17442F"/>
+<text x="221.7" y="565.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" fill="#F0F6FC" font-weight="600" text-anchor="middle">vocals adapter</text>
+<text x="221.7" y="584.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" fill="#D1D7E0" text-anchor="middle">residual, after each block</text>
+<path d="M313.3,568.0 L344.0,568.0" fill="none" stroke="#A6AFBA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M349.3,568.0 L340.8,571.2 L343.2,568.0 L340.8,564.8 Z" fill="#A6AFBA"/>
+<rect x="349.3" y="542.0" width="189.8" height="52" rx="7" fill="#17442F"/>
+<text x="444.2" y="565.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" fill="#F0F6FC" font-weight="600" text-anchor="middle">stereo exchange</text>
+<text x="444.2" y="584.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" fill="#D1D7E0" text-anchor="middle">between the two channels</text>
+<path d="M539.1,568.0 L569.9,568.0" fill="none" stroke="#A6AFBA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M575.1,568.0 L566.6,571.2 L569.0,568.0 L566.6,564.8 Z" fill="#A6AFBA"/>
+<rect x="575.1" y="542.0" width="201.6" height="52" rx="7" fill="#17442F"/>
+<text x="675.9" y="565.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" fill="#F0F6FC" font-weight="600" text-anchor="middle">4 more blocks A</text>
+<text x="675.9" y="584.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" fill="#D1D7E0" text-anchor="middle">each through a learned gate</text>
+<path d="M776.7,568.0 L807.4,568.0" fill="none" stroke="#A6AFBA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M812.7,568.0 L804.2,571.2 L806.6,568.0 L804.2,564.8 Z" fill="#A6AFBA"/>
+<rect x="812.7" y="542.0" width="178.3" height="52" rx="7" fill="#4A3511"/>
+<text x="901.9" y="565.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" fill="#F0F6FC" font-weight="600" text-anchor="middle">two heads</text>
+<text x="901.9" y="584.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" fill="#D1D7E0" text-anchor="middle">vocals · accompaniment</text>
+<text x="24.0" y="652.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14.5" fill="#D1D7E0" text-anchor="start"><tspan font-weight="600">Realtime checkpoint:</tspan> the same blocks run causally, with a look-ahead <tspan font-style="italic">ℓ</tspan> ∈ {0, 2, 4} frames as a learned embedding.</text>
+<text x="24.0" y="675.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14.5" fill="#D1D7E0" text-anchor="start"><tspan font-weight="600">Offline checkpoint:</tspan> two-sided, 8 s windows; a learned row per voice policy, added to every band token, picks foreground or both.</text>
 </svg>

@@ -1,0 +1,16 @@
+{
+  "model": "models/denoiser_v1_5.safetensors",
+  "model_sha256": "1cd585365e4a1666c8ea6b016eaabf083bba4bf580ba97ef1f44965e0c890744",
+  "precision": "fp32",
+  "mode": "offline",
+  "lookahead_frames": 0,
+  "chunk_seconds": 2.0,
+  "overlap_seconds": 0.5,
+  "tolerance": 0.0001,
+  "render_device": "cpu",
+  "reference": "training-side reference implementation (the training checkpoint's network, never the release file or the package, over the clip in make_goldens.py's own copy of the package's offline window placement: every window a full one, the last ending at the clip's end and fading in where the window before it fades out)",
+  "input_sha256": "3a93a2276869710f540599287af77f342a40bdf16416321899cbacc16546b7b0",
+  "expected_sha256": "e7f92263fce8cd01b0f2f30e4827983e66ada5b7c3091bff8ca36073faeecd66",
+  "policy": "vocals",
+  "expected_rest_sha256": "631d3e1f11d5f60972b74f94d1fb930a569780f2f21693652c28bc4cdeca633d"
+}

@@ -30,8 +30,10 @@ python demo/app.py
 ```
 
 Open `http://127.0.0.1:7860`. Microphone access requires localhost or HTTPS.
-The default models download from `inworld/voice-isolator` on first use.
-Offline uses `voice-isolator-v1`; Online uses `voice-isolator-v1-realtime`
+The default models download on first use, from `inworld/voice-isolator-v1.5`
+and `inworld/voice-isolator`. Offline uses `voice-isolator-v1.5` and asks what
+to keep: the main speaker, everyone talking, or a song's vocals, in stereo, with
+the accompaniment beside them. Online uses `voice-isolator-v1-realtime`
 with 20 ms of look-ahead. Each tab keeps its own model loaded in its fixed mode
 and names it: they are different models, so the same audio gives slightly
 different results on the two tabs.
@@ -61,11 +63,13 @@ Limits, for a demo shared with a few people:
   progress waits; a take kept waiting more than about 45 seconds stops.
 See the [model card](../MODEL_CARD.md) for model details.
 
-- `--examples ''` hides samples; uploads and recording remain available.
+- `--examples DIRECTORY` shows that folder's audio as the samples; `--examples ''` hides samples, and uploads
+  and recording remain available. A `manifest.json` in the folder may name a sample and say what picking it
+  sets: `[{"file": "song.flac", "label": "A song", "policy": "vocals"}]`.
 - `--port 7861` changes the port. The default host is loopback; use
   `--server-name 0.0.0.0` for access from other machines.
 - `--share` creates a temporary public Gradio URL. `--url-file staging/demo_url.txt`
   records the local and share URLs; create `staging/` first.
 - `VOICE_ISOLATION_DEMO_AUTH=user:password` enables authentication.
-- `VOICE_ISOLATION_OFFLINE_MODEL` and `VOICE_ISOLATION_ONLINE_MODEL` set the two
-  default checkpoints; `VOICE_ISOLATION_EXAMPLES` sets the samples directory.
+- `VOICE_ISOLATION_OFFLINE_MODEL` and `VOICE_ISOLATION_ONLINE_MODEL` set the default
+  checkpoints; `VOICE_ISOLATION_EXAMPLES` sets the samples directory.

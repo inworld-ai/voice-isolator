@@ -11,11 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Streams a recording on an NVIDIA GPU, with and without CUDA graphs.
+"""Streams a recording on an NVIDIA GPU: plain, on kernels and on graphs.
 
 Plays the recording into a live session in 20 ms pieces, as a microphone
-delivers them, once as a plain stream and once with ``cuda_graphs=True``,
-and reports how long each push took and how far the two outputs differ.
+delivers them, three times: as the plain stream (``cuda_kernels=False``),
+as the default one, which runs the Triton kernels, and with
+``cuda_graphs=True``. It reports how long each push took, how far the
+kernels move the output from the plain stream's, and that the graphs do not
+move it further.
 ``--streams`` runs that many copies in lockstep as one batch, as a server
 with several live calls would. The pushes run back to back rather than
 every 20 ms, so the run also shows how much faster than real time it went.
@@ -36,9 +39,10 @@ PIECE = 960  # 20 ms at 48 kHz
 
 
 def stream(isolator: voice_isolation.VoiceIsolator, clips: torch.Tensor,
-           cuda_graphs: bool) -> tuple[np.ndarray, list[float]]:
-    """The voice of ``clips`` [streams, samples] and each push's seconds."""
-    session = isolator.stream(cuda_graphs=cuda_graphs)
+           **options: bool) -> tuple[np.ndarray, list[float]]:
+    """The voice of ``clips`` [streams, samples] and each push's seconds, with
+    the options of ``VoiceIsolator.stream``."""
+    session = isolator.stream(**options)
     voice, seconds = [], []
     for start in range(0, clips.shape[-1], PIECE):
         began = time.perf_counter()
@@ -82,12 +86,16 @@ def main(argv: list[str] | None = None) -> None:
     wav = voice_isolation.resample(wav, sample_rate, voice_isolation.SR)
     clips = wav[None].repeat(args.streams, 1)
     audio_seconds = clips.numel() / voice_isolation.SR
-    plain, plain_seconds = stream(isolator, clips, cuda_graphs=False)
+    plain, plain_seconds = stream(isolator, clips, cuda_kernels=False)
+    default, default_seconds = stream(isolator, clips)
     graphed, graphed_seconds = stream(isolator, clips, cuda_graphs=True)
     report("plain", plain_seconds, audio_seconds)
+    report("default", default_seconds, audio_seconds)
     report("cuda_graphs", graphed_seconds, audio_seconds)
-    print(f"largest difference between the two: "
-          f"{np.abs(plain - graphed).max():.2e}")
+    print(f"largest difference between the plain and the default stream: "
+          f"{np.abs(plain - default).max():.2e}")
+    print(f"largest difference between the default stream and cuda_graphs: "
+          f"{np.abs(default - graphed).max():.2e}")
     if args.output:
         voice_isolation.save_audio(args.output, graphed[0], voice_isolation.SR)
 

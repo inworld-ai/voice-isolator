@@ -122,7 +122,7 @@ def _clip(seconds, seed=0):
 
 
 def _run(model, clip, sizes, **kw):
-    stream = streaming.Stream(model, **kw)
+    stream = streaming.Stream(model, cuda_kernels=True, **kw)
     pieces, pos, index = [], 0, 0
     while pos < clip.shape[-1]:
         step = sizes[index % len(sizes)]
@@ -191,3 +191,18 @@ def test_a_stream_with_heads_of_128_attends_as_the_eager_one(
         assert (fused - eager).abs().max() <= 1e-2 * eager.abs().max()
     else:
         assert torch.equal(fused, eager)
+
+
+def test_a_moving_stream_compiles_no_new_attention_kernel():
+    """Triton compiles a variant per class of each integer it specializes:
+    1, a multiple of 16 or any other. The ones a stream moves are not
+    specialized, so no push in a live call waits for a compile."""
+    attention_kernel = pytest.importorskip(
+        "inworld.voice_isolation.cuda.attention_kernel")
+
+    kernel = attention_kernel._attend_kernel  # pylint: disable=protected-access
+
+    one_variant = {
+        param.name for param in kernel.params if param.do_not_specialize
+    }
+    assert {"first_at", "start", "frames"} <= one_variant
