@@ -73,12 +73,22 @@ jobs:
 
   ci:
     needs: preflight
+    # GitHub refuses to start the run when a called job asks for more than this
+    # grants: ci.yml's import approval reads the run, though a release skips it.
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/ci.yml
     with:
       release: true
 
   verify:
     needs: ci
+    # State the result it needs: a release skips ci.yml's import approval, and
+    # a skipped job must never skip this one.
+    if: >-
+      !cancelled() &&
+      needs.ci.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -156,6 +166,10 @@ jobs:
   publish:
     needs: [preflight, ci, verify]
     if: >-
+      !cancelled() &&
+      needs.preflight.result == 'success' &&
+      needs.ci.result == 'success' &&
+      needs.verify.result == 'success' &&
       github.server_url == 'https://github.com' &&
       github.repository == 'inworld-ai/voice-isolator' &&
       !github.event.repository.private && github.ref_type == 'tag'

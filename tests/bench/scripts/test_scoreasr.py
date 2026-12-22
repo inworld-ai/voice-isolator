@@ -473,6 +473,9 @@ def test_whisper_normaliser_when_its_tokenizer_is_cached():
     except Exception as e:  # pylint: disable=broad-exception-caught
         # no cached tokenizer and no network: whatever stops it, the test skips
         pytest.skip(f"whisper tokenizer unavailable: {e}")
+    # pylint: disable-next=protected-access
+    if getattr(norm._tok, "english_spelling_normalizer", True) is None:
+        pytest.skip("whisper tokenizer incomplete: the Hub refused a file")
     assert (norm.tokens("Hello, World! It's 5 o'clock.",
                         "en") == "hello world it is 50 clock".split())
     assert norm.tokens("Ça va, l'ami ?", "fr") == ["ça", "va", "l", "ami"]
